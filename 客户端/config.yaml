@@ -1,0 +1,19 @@
+﻿server:
+  host: 127.0.0.1
+  port: 4000
+  timeout_seconds: 10
+  use_socks_proxy: false
+  socks_proxy: localhost:10808
+client:
+  name: node-a
+  secret: change-this-a
+  forward_host: 127.0.0.1
+  log_file: client.log
+  control_port: 4051
+  control_socket: /tmp/relay_tunnel_control.sock
+pairings:
+  - target_name: node-b
+    remote_secret: change-this-b
+    local_port: 8081
+    remote_port: 5000
+    auto_connect: false
