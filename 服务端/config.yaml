@@ -3,8 +3,11 @@
   port: 4000
   timeout_seconds: 10
   log_file: server.log
+auth:
+  server_secret: change-this-server-secret
+tls:
+  cert_file: keys/server_cert.pem
+  key_file: keys/server_tls_key.pem
 clients:
   - name: node-a
-    secret: change-this-a
   - name: node-b
-    secret: change-this-b

@@ -1,9 +1,10 @@
-﻿server:
+server:
   host: 127.0.0.1
   port: 4000
   timeout_seconds: 10
   use_socks_proxy: false
   socks_proxy: localhost:10808
+  auth_secret: change-this-server-secret
 client:
   name: node-a
   secret: change-this-a
@@ -11,9 +12,13 @@ client:
   log_file: client.log
   control_port: 4051
   control_socket: /tmp/relay_tunnel_control.sock
+  reconnect_interval_seconds: 5
+  max_resend_attempts: 3
+tls:
+  server_fingerprint: C2:29:F7:2A:89:72:8F:02:2F:98:CE:1C:7F:F3:8F:FD:CF:8E:FB:FF:55:C8:CD:CA:28:E5:45:13:C0:FC:CA:83
 pairings:
-  - target_name: node-b
-    remote_secret: change-this-b
-    local_port: 8081
-    remote_port: 5000
-    auto_connect: false
+- target_name: node-b
+  remote_secret: change-this-b
+  local_port: 81
+  remote_port: 80
+  auto_connect: true

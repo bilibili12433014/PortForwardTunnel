@@ -3,8 +3,10 @@
 import base64
 import os
 import socket
+import ssl
 import sys
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,7 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from shared.config import load_yaml
-from shared.crypto import SessionCipher, generate_rsa_pair, generate_session_key, rsa_encrypt, verify_hash
+from shared.crypto import SessionCipher, ensure_self_signed_cert, generate_rsa_pair, generate_session_key, random_salt, rsa_encrypt, verify_slow_proof
 from shared.logging_utils import setup_logger
 from shared.protocol import FramedSocket, SecureChannel
 
@@ -27,6 +29,7 @@ class ClientSession:
     address: tuple[str, int]
     channel: SecureChannel
     public_key: bytes
+    last_seen: float
 
 
 class TunnelServer:
@@ -38,14 +41,16 @@ class TunnelServer:
         self.timeout = int(self.config.get("server", {}).get("timeout_seconds", 10))
         self.log_path = ROOT / "服务端" / self.config.get("server", {}).get("log_file", "server.log")
         self.logger = setup_logger("tunnel.server", self.log_path)
-        self.client_secrets = {item["name"]: item["secret"] for item in self.config.get("clients", []) if item.get("name") and item.get("secret")}
+        self.server_secret = str(self.config.get("auth", {}).get("server_secret", ""))
+        self.allowed_clients = sorted({str(item.get("name")) for item in self.config.get("clients", []) if item.get("name")})
         self.private_key, self.public_key = self._load_or_create_keys()
+        self.tls_context = self._build_tls_context()
         self.clients: dict[str, ClientSession] = {}
         self.pending_tunnels: dict[str, dict[str, Any]] = {}
         self.tunnels: dict[str, dict[str, Any]] = {}
         self.streams: dict[str, dict[str, Any]] = {}
         self.lock = threading.RLock()
-        self.server_socket: socket.socket | None = None
+
 
     def _load_or_create_keys(self) -> tuple[bytes, bytes]:
         key_dir = ROOT / "服务端" / "keys"
@@ -59,20 +64,32 @@ class TunnelServer:
         public_path.write_bytes(public_key)
         return private_key, public_key
 
+    def _build_tls_context(self) -> ssl.SSLContext:
+        tls_config = self.config.get("tls", {})
+        cert_path = self.config_path.parent / tls_config.get("cert_file", "keys/server_cert.pem")
+        key_path = self.config_path.parent / tls_config.get("key_file", "keys/server_tls_key.pem")
+        ensure_self_signed_cert(cert_path, key_path, common_name=self.config.get("server", {}).get("host", "relay-tunnel"))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+        return context
+
     def start(self) -> None:
-        self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.server_socket.bind((self.host, self.port))
-        self.server_socket.listen(128)
+        server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server_socket.bind((self.host, self.port))
+        server_socket.listen(128)
         self.logger.info("server started at %s:%s", self.host, self.port)
         while True:
-            client_sock, address = self.server_socket.accept()
-            client_sock.settimeout(None)
-            threading.Thread(target=self._client_worker, args=(client_sock, address), daemon=True).start()
+            raw_sock, address = server_socket.accept()
+            threading.Thread(target=self._client_worker, args=(raw_sock, address), daemon=True).start()
 
-    def _client_worker(self, client_sock: socket.socket, address: tuple[str, int]) -> None:
+    def _client_worker(self, raw_sock: socket.socket, address: tuple[str, int]) -> None:
+        client_sock: socket.socket | None = None
         session_name = None
         try:
+            client_sock = self.tls_context.wrap_socket(raw_sock, server_side=True)
+            client_sock.settimeout(None)
             framed = FramedSocket(client_sock)
             hello = framed.recv_json()
             if hello.get("type") != "auth_hello":
@@ -80,63 +97,89 @@ class TunnelServer:
             name = str(hello.get("name", "")).strip()
             salt = str(hello.get("salt", ""))
             timestamp = int(hello.get("timestamp", 0))
+            proof_salt = str(hello.get("proof_salt", ""))
             proof = str(hello.get("proof", ""))
-            secret = self.client_secrets.get(name)
-            if not secret or not verify_hash(secret, salt, timestamp, proof, self.timeout):
+            if (self.allowed_clients and name not in self.allowed_clients) or not self.server_secret or not verify_slow_proof(self.server_secret, salt, timestamp, proof_salt, proof, self.timeout):
                 framed.send_json({"type": "auth_fail", "reason": "invalid credentials"})
                 raise PermissionError(f"auth failed for {name}")
             client_public_key = hello.get("client_public_key", "").encode("utf-8")
             session_key = generate_session_key()
-            framed.send_json(
-                {
-                    "type": "auth_ok",
-                    "server_public_key": self.public_key.decode("utf-8"),
-                    "encrypted_session_key": base64.b64encode(rsa_encrypt(client_public_key, session_key)).decode("ascii"),
-                }
-            )
+            framed.send_json({"type": "auth_ok", "server_public_key": self.public_key.decode("utf-8"), "encrypted_session_key": base64.b64encode(rsa_encrypt(client_public_key, session_key)).decode("ascii")})
             channel = SecureChannel(framed, SessionCipher(session_key))
-            session = ClientSession(name=name, socket=client_sock, address=address, channel=channel, public_key=client_public_key)
+            session = ClientSession(name=name, socket=client_sock, address=address, channel=channel, public_key=client_public_key, last_seen=time.time())
             with self.lock:
                 old = self.clients.get(name)
                 self.clients[name] = session
-                if old and old.socket is not client_sock:
-                    try:
-                        old.socket.close()
-                    except OSError:
-                        pass
+            if old and old.socket is not client_sock:
+                try:
+                    old.channel.send({"type": "session_replaced", "reason": "same client logged in elsewhere"})
+                except Exception:
+                    pass
+                try:
+                    old.socket.close()
+                except OSError:
+                    pass
+                self.logger.info("client %s session replaced by %s:%s", name, address[0], address[1])
             session_name = name
             self.logger.info("client %s authenticated from %s:%s", name, address[0], address[1])
             while True:
                 message = channel.recv()
+                session.last_seen = time.time()
                 self._dispatch(session, message)
         except Exception as exc:
             self.logger.exception("client worker error from %s: %s", address, exc)
         finally:
-            if session_name:
-                with self.lock:
-                    current = self.clients.get(session_name)
-                    if current and current.socket is client_sock:
-                        self.clients.pop(session_name, None)
-                self._cleanup_client_resources(session_name)
+            if session_name and client_sock is not None:
+                self._remove_client(session_name, client_sock)
             try:
-                client_sock.close()
+                if client_sock is not None:
+                    client_sock.close()
+                else:
+                    raw_sock.close()
             except OSError:
                 pass
 
-    def _cleanup_client_resources(self, client_name: str) -> None:
+    def _remove_client(self, client_name: str, client_sock: socket.socket) -> None:
+        peers_to_notify: list[tuple[str, dict[str, Any]]] = []
         with self.lock:
+            current = self.clients.get(client_name)
+            if current is not None and current.socket is not client_sock:
+                return
+            if current and current.socket is client_sock:
+                self.clients.pop(client_name, None)
             pending_ids = [rid for rid, item in self.pending_tunnels.items() if item["requester"] == client_name or item["target"] == client_name]
             tunnel_ids = [tid for tid, item in self.tunnels.items() if client_name in (item["a"], item["b"])]
             stream_ids = [sid for sid, item in self.streams.items() if client_name in (item["from"], item["to"])]
             for rid in pending_ids:
-                self.pending_tunnels.pop(rid, None)
+                pending = self.pending_tunnels.pop(rid, None)
+                if not pending:
+                    continue
+                other = pending["target"] if pending["requester"] == client_name else pending["requester"]
+                peers_to_notify.append((other, {"type": "tunnel_denied", "request_id": rid, "reason": f"client {client_name} disconnected"}))
             for tid in tunnel_ids:
-                self.tunnels.pop(tid, None)
+                tunnel = self.tunnels.pop(tid, None)
+                if not tunnel:
+                    continue
+                other = tunnel["b"] if tunnel["a"] == client_name else tunnel["a"]
+                peers_to_notify.append((other, {"type": "tunnel_closed", "tunnel_id": tid, "reason": f"client {client_name} disconnected"}))
             for sid in stream_ids:
-                self.streams.pop(sid, None)
+                stream = self.streams.pop(sid, None)
+                if not stream:
+                    continue
+                other = stream["to"] if stream["from"] == client_name else stream["from"]
+                peers_to_notify.append((other, {"type": "stream_error", "stream_id": sid, "tunnel_id": stream["tunnel_id"], "reason": f"client {client_name} disconnected"}))
+        for peer, payload in peers_to_notify:
+            self._safe_send(peer, payload)
+
+    def _safe_send(self, client_name: str, payload: dict[str, Any]) -> None:
+        try:
+            self._send_to(client_name, payload)
+        except Exception:
+            pass
 
     def _send_to(self, client_name: str, payload: dict[str, Any]) -> None:
-        session = self.clients.get(client_name)
+        with self.lock:
+            session = self.clients.get(client_name)
         if not session:
             raise ConnectionError(f"client {client_name} offline")
         session.channel.send(payload)
@@ -168,12 +211,9 @@ class TunnelServer:
 
     def _handle_list_clients(self, session: ClientSession) -> None:
         with self.lock:
-            all_names = sorted(self.client_secrets.keys())
+            all_names = self.allowed_clients
             online = set(self.clients.keys())
-        session.channel.send({
-            "type": "clients_list",
-            "clients": [{"name": name, "online": name in online} for name in all_names if name != session.name],
-        })
+        session.channel.send({"type": "clients_list", "clients": [{"name": name, "online": name in online} for name in all_names if name != session.name]})
 
     def _handle_open_tunnel_request(self, session: ClientSession, message: dict[str, Any]) -> None:
         request_id = str(message.get("request_id") or uuid.uuid4().hex)
@@ -186,65 +226,26 @@ class TunnelServer:
             if target not in self.clients:
                 session.channel.send({"type": "tunnel_denied", "request_id": request_id, "reason": "target offline"})
                 return
-            self.pending_tunnels[request_id] = {
-                "requester": session.name,
-                "target": target,
-                "target_port": target_port,
-                "listen_port": int(message.get("listen_port", 0)),
-            }
-        self._send_to(
-            target,
-            {
-                "type": "tunnel_auth_request",
-                "request_id": request_id,
-                "requester": session.name,
-                "target_port": target_port,
-                "salt": message.get("salt"),
-                "timestamp": message.get("timestamp"),
-                "proof": message.get("proof"),
-            },
-        )
+            self.pending_tunnels[request_id] = {"requester": session.name, "target": target, "target_port": target_port, "listen_port": int(message.get("listen_port", 0))}
+        self._safe_send(target, {"type": "tunnel_auth_request", "request_id": request_id, "requester": session.name, "target_port": target_port, "salt": message.get("salt"), "timestamp": message.get("timestamp"), "proof_salt": message.get("proof_salt"), "proof": message.get("proof")})
 
     def _handle_tunnel_auth_response(self, session: ClientSession, message: dict[str, Any]) -> None:
         request_id = str(message.get("request_id", ""))
         with self.lock:
             pending = self.pending_tunnels.pop(request_id, None)
         if not pending:
-            session.channel.send({"type": "error", "message": f"unknown request {request_id}"})
             return
         requester = pending["requester"]
         if session.name != pending["target"]:
             return
         if not message.get("accepted"):
-            self._send_to(requester, {"type": "tunnel_denied", "request_id": request_id, "reason": message.get("reason", "denied")})
+            self._safe_send(requester, {"type": "tunnel_denied", "request_id": request_id, "reason": message.get("reason", "denied")})
             return
         tunnel_id = uuid.uuid4().hex
         with self.lock:
-            self.tunnels[tunnel_id] = {
-                "a": requester,
-                "b": pending["target"],
-                "target_port": pending["target_port"],
-                "listen_port": pending["listen_port"],
-            }
-        opened_message = {
-            "type": "tunnel_opened",
-            "request_id": request_id,
-            "tunnel_id": tunnel_id,
-            "peer": pending["target"],
-            "target_port": pending["target_port"],
-            "listen_port": pending["listen_port"],
-        }
-        self._send_to(requester, opened_message)
-        self._send_to(
-            pending["target"],
-            {
-                "type": "tunnel_registered",
-                "request_id": request_id,
-                "tunnel_id": tunnel_id,
-                "peer": requester,
-                "target_port": pending["target_port"],
-            },
-        )
+            self.tunnels[tunnel_id] = {"a": requester, "b": pending["target"], "target_port": pending["target_port"], "listen_port": pending["listen_port"]}
+        self._safe_send(requester, {"type": "tunnel_opened", "request_id": request_id, "tunnel_id": tunnel_id, "peer": pending["target"], "target_port": pending["target_port"], "listen_port": pending["listen_port"]})
+        self._safe_send(pending["target"], {"type": "tunnel_registered", "request_id": request_id, "tunnel_id": tunnel_id, "peer": requester, "target_port": pending["target_port"]})
 
     def _handle_start_stream(self, session: ClientSession, message: dict[str, Any]) -> None:
         tunnel_id = str(message.get("tunnel_id", ""))
@@ -252,26 +253,17 @@ class TunnelServer:
         with self.lock:
             tunnel = self.tunnels.get(tunnel_id)
             if not tunnel:
-                session.channel.send({"type": "stream_error", "stream_id": stream_id, "reason": "unknown tunnel"})
+                session.channel.send({"type": "stream_error", "stream_id": stream_id, "tunnel_id": tunnel_id, "reason": "unknown tunnel"})
                 return
             if session.name == tunnel["a"]:
                 peer = tunnel["b"]
             elif session.name == tunnel["b"]:
                 peer = tunnel["a"]
             else:
-                session.channel.send({"type": "stream_error", "stream_id": stream_id, "reason": "forbidden"})
+                session.channel.send({"type": "stream_error", "stream_id": stream_id, "tunnel_id": tunnel_id, "reason": "forbidden"})
                 return
             self.streams[stream_id] = {"tunnel_id": tunnel_id, "from": session.name, "to": peer}
-        self._send_to(
-            peer,
-            {
-                "type": "incoming_stream",
-                "tunnel_id": tunnel_id,
-                "stream_id": stream_id,
-                "peer": session.name,
-                "target_port": tunnel["target_port"],
-            },
-        )
+        self._safe_send(peer, {"type": "incoming_stream", "tunnel_id": tunnel_id, "stream_id": stream_id, "peer": session.name, "target_port": tunnel["target_port"]})
 
     def _forward_stream_message(self, session: ClientSession, message: dict[str, Any]) -> None:
         stream_id = str(message.get("stream_id", ""))
@@ -280,22 +272,29 @@ class TunnelServer:
         if not stream:
             return
         target = stream["to"] if session.name == stream["from"] else stream["from"]
-        if message.get("type") == "stream_end":
+        if message.get("type") in {"stream_end", "stream_error"}:
             with self.lock:
                 self.streams.pop(stream_id, None)
-        self._send_to(target, message)
+        self._safe_send(target, message)
 
     def _handle_close_tunnel(self, session: ClientSession, message: dict[str, Any]) -> None:
         tunnel_id = str(message.get("tunnel_id", ""))
         with self.lock:
             tunnel = self.tunnels.pop(tunnel_id, None)
+            stream_records = [(sid, self.streams.pop(sid)) for sid, item in list(self.streams.items()) if item["tunnel_id"] == tunnel_id]
         if not tunnel:
             return
         peer = tunnel["b"] if session.name == tunnel["a"] else tunnel["a"]
-        if peer in self.clients:
-            self._send_to(peer, {"type": "tunnel_closed", "tunnel_id": tunnel_id})
+        self._safe_send(peer, {"type": "tunnel_closed", "tunnel_id": tunnel_id, "reason": "peer closed"})
+        for stream_id, stream in stream_records:
+            self._safe_send(stream["from"], {"type": "stream_error", "stream_id": stream_id, "tunnel_id": tunnel_id, "reason": "tunnel closed"})
+            self._safe_send(stream["to"], {"type": "stream_error", "stream_id": stream_id, "tunnel_id": tunnel_id, "reason": "tunnel closed"})
 
 
 if __name__ == "__main__":
     config_file = os.environ.get("TUNNEL_SERVER_CONFIG", str(ROOT / "服务端" / "config.yaml"))
     TunnelServer(config_file).start()
+
+
+
+
