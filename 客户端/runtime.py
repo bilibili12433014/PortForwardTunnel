@@ -233,6 +233,9 @@ class ClientRuntime:
         self.message_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self.control_server = ControlServer(self)
         self.exit_reason = ""
+        self.connection_error = ""
+        self.connection_notice = ""
+        self.can_open_tunnels = False
         self.remote_clients_refreshing = threading.Event()
         self.remote_clients_requested_at = 0.0
         self.remote_clients_updated_at = 0.0
@@ -304,6 +307,20 @@ class ClientRuntime:
             raise ssl.SSLError("server did not provide a TLS certificate")
         self._pin_server_fingerprint(certificate_fingerprint(cert_der))
 
+    def _store_assigned_server_secret(self, assigned_auth_secret: str) -> str:
+        secret = str(assigned_auth_secret).strip()
+        if not secret:
+            return ""
+        self.server_secret = secret
+        self.config.setdefault("server", {})["auth_secret"] = secret
+        try:
+            save_yaml(self.config_path, self.config)
+            self.logger.info("updated server auth secret for client %s", self.name)
+            return "已通过超级密钥注册，客户端专属连接密钥已更新"
+        except Exception as exc:
+            self.logger.exception("failed to persist assigned server auth secret: %s", exc)
+            return f"已收到客户端专属连接密钥，但写入配置失败: {exc}"
+
     def _build_control_endpoint(self):
         if os.name == "nt":
             return ("127.0.0.1", int(self.config.get("client", {}).get("control_port", 4051)))
@@ -341,11 +358,15 @@ class ClientRuntime:
 
     def _connection_supervisor(self) -> None:
         while not self.stop_event.is_set():
+            reason = "server disconnected"
             try:
                 self._connect_and_loop()
             except Exception as exc:
+                reason = str(exc)
                 self.logger.exception("connection loop error: %s", exc)
-            self._handle_connection_loss("server disconnected")
+            with self.state_lock:
+                self.connection_error = reason
+            self._handle_connection_loss(reason)
             if not self.stop_event.is_set():
                 time.sleep(self.reconnect_interval)
 
@@ -363,12 +384,17 @@ class ClientRuntime:
         framed.send_json({"type": "auth_hello", "name": self.name, "salt": login_salt, "timestamp": login_timestamp, "proof_salt": login_proof_salt, "proof": build_slow_proof(self.server_secret, login_salt, login_timestamp, login_proof_salt), "client_public_key": self.public_key.decode("utf-8")})
         response = framed.recv_json()
         if response.get("type") != "auth_ok":
-            raise ConnectionError(response.get("reason", "auth failed"))
+            raise ConnectionError(str(response.get("reason", "登录失败")))
+        assigned_auth_secret = str(response.get("assigned_auth_secret", "")).strip()
+        connection_notice = self._store_assigned_server_secret(assigned_auth_secret) if assigned_auth_secret else ""
         session_key = rsa_decrypt(self.private_key, base64.b64decode(response["encrypted_session_key"]))
         with self.state_lock:
             self.channel = SecureChannel(framed, SessionCipher(session_key))
             self.connection_generation += 1
             generation = self.connection_generation
+            self.can_open_tunnels = str(response.get("tunnel_permission", "")).strip() == "full"
+            self.connection_error = ""
+            self.connection_notice = connection_notice
         self.connected.set()
         self.logger.info("connected to server %s:%s", self.server_host, self.server_port)
         self.request_remote_clients_refresh(force=True)
@@ -429,7 +455,10 @@ class ClientRuntime:
                 counts[pairing.target_name] = counts.get(pairing.target_name, 0) + 1
                 pairings.append({"target_name": pairing.target_name, "local_port": pairing.local_port, "remote_port": pairing.remote_port, "auto_connect": pairing.auto_connect, "tunnel_id": pairing.tunnel_id, "status": pairing.status, "last_error": pairing.last_error, "desired_active": pairing.desired_active, "secret_configured": bool(self._remote_secret_for_target(pairing.target_name))})
             remotes = [{"target_name": remote.target_name, "remote_secret": remote.remote_secret, "secret_configured": bool(remote.remote_secret), "forward_count": counts.get(remote.target_name, 0)} for remote in self.remote_profiles]
-        return {"client": self.name, "connected": connected, "server": f"{self.server_host}:{self.server_port}", "remote_clients": remote_clients, "remotes": remotes, "pairings": pairings, "streams": streams, "exit_reason": self.exit_reason, "clients_updated_at": self.remote_clients_updated_at, "clients_refreshing": self.remote_clients_refreshing.is_set(), "clients_requested_at": self.remote_clients_requested_at}
+            connection_error = self.connection_error
+            connection_notice = self.connection_notice
+            can_open_tunnels = self.can_open_tunnels
+        return {"client": self.name, "connected": connected, "server": f"{self.server_host}:{self.server_port}", "remote_clients": remote_clients, "remotes": remotes, "pairings": pairings, "streams": streams, "exit_reason": self.exit_reason, "connection_error": connection_error, "connection_notice": connection_notice, "can_open_tunnels": can_open_tunnels, "clients_updated_at": self.remote_clients_updated_at, "clients_refreshing": self.remote_clients_refreshing.is_set(), "clients_requested_at": self.remote_clients_requested_at}
 
     def request_remote_clients_refresh(self, force: bool = False) -> None:
         if not self.connected.is_set():
@@ -503,12 +532,21 @@ class ClientRuntime:
         with self.state_lock:
             pairing = self._find_pairing(target_name, local_port, remote_port)
             if not pairing:
-                return {"ok": False, "message": "forward not found"}
+                return {"ok": False, "message": "未找到转发配置"}
             pairing.desired_active = True
             pairing.reconnect_at = 0.0
+            connected = self.connected.is_set()
+            can_open_tunnels = self.can_open_tunnels
+        if not connected:
+            return {"ok": False, "message": self.connection_error or "未连接到服务器"}
+        if not can_open_tunnels:
+            with self.state_lock:
+                pairing.status = "restricted"
+                pairing.last_error = "权限受限：当前登录密钥仅允许被转发，不能发起转发"
+            return {"ok": False, "message": "权限受限：当前登录密钥仅允许被转发，不能发起转发"}
         try:
             self._open_tunnel(pairing)
-            return {"ok": True, "message": "connecting"}
+            return {"ok": True, "message": "正在连接转发"}
         except Exception as exc:
             with self.state_lock:
                 pairing.status = "waiting_reconnect"
@@ -549,13 +587,22 @@ class ClientRuntime:
                 if pairing.desired_active or pairing.auto_connect:
                     pairing.desired_active = True
                     pairing.tunnel_id = None
-                    pairing.status = "waiting_reconnect"
                     pairing.last_request_id = None
-                    pairing.reconnect_at = time.time()
+                    if self.can_open_tunnels:
+                        pairing.status = "waiting_reconnect"
+                        pairing.last_error = ""
+                        pairing.reconnect_at = time.time()
+                    else:
+                        pairing.status = "restricted"
+                        pairing.last_error = "权限受限：当前登录密钥仅允许被转发，不能发起转发"
+                        pairing.reconnect_at = 0.0
 
     def _pairing_rebuilder_loop(self) -> None:
         while not self.stop_event.is_set():
             if not self.connected.is_set():
+                time.sleep(1)
+                continue
+            if not self.can_open_tunnels:
                 time.sleep(1)
                 continue
             with self.state_lock:
@@ -901,6 +948,8 @@ class ClientRuntime:
     def _handle_session_replaced(self, reason: str) -> None:
         self.logger.warning("session replaced: %s", reason)
         self.exit_reason = reason
+        self.connection_error = reason
+        self.can_open_tunnels = False
         self.stop_event.set()
         self.connected.clear()
         with self.state_lock:
@@ -929,6 +978,7 @@ class ClientRuntime:
             return
         with self.state_lock:
             self.connected.clear()
+            self.can_open_tunnels = False
             channel = self.channel
             self.channel = None
             self.connection_generation += 1
@@ -967,5 +1017,8 @@ def build_socket_control(config_path: str | Path):
     else:
         endpoint = config.get("client", {}).get("control_socket", "/tmp/relay_tunnel_control.sock")
     return SocketControlClient(endpoint)
+
+
+
 
 

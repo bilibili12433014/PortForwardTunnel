@@ -4,7 +4,7 @@ server:
   timeout_seconds: 10
   use_socks_proxy: false
   socks_proxy: localhost:10808
-  auth_secret: change-this-server-secret
+  auth_secret: 35db92efbd754e0cbfeae3a6e8b80d88
 client:
   name: node-a
   secret: change-this-a
@@ -19,6 +19,8 @@ tls:
 remotes:
 - target_name: node-b
   remote_secret: change-this-
+- target_name: node-c1
+  remote_secret: change-this-c
 forwards:
 - target_name: node-b
   local_port: 81
@@ -26,5 +28,9 @@ forwards:
   auto_connect: true
 - target_name: node-b
   local_port: 82
+  remote_port: 80
+  auto_connect: true
+- target_name: node-c1
+  local_port: 83
   remote_port: 80
   auto_connect: true

@@ -259,7 +259,7 @@ class TunnelUI:
 
     def _clients_status_text(self) -> str:
         if not self.state.get("connected"):
-            return "服务器未连接"
+            return self.state.get("connection_error") or "服务器未连接"
         updated_at = self.state.get("clients_updated_at", 0.0)
         if updated_at:
             return f"客户端列表最近刷新: {time.strftime('%H:%M:%S', time.localtime(updated_at))}"
@@ -287,7 +287,8 @@ class TunnelUI:
         else:
             self.remote_status_text.set_text("请先从左侧选择一个客户端")
         connected = "已连接" if self.state.get("connected") else "未连接"
-        self.summary_text.set_text(f"当前客户端: {self.state.get('client', '-')}  服务器: {self.state.get('server', '-')}  状态: {connected}  服务器客户端: {len(self.clients)}  转发组: {len(self.state.get('pairings', []))}  活跃流: {self.state.get('streams', 0)}")
+        permission = "可发起转发" if self.state.get("can_open_tunnels") else ("仅允许被转发" if self.state.get("connected") else "未登录")
+        self.summary_text.set_text(f"当前客户端: {self.state.get('client', '-')}  服务器: {self.state.get('server', '-')}  状态: {connected}  权限: {permission}  服务器客户端: {len(self.clients)}  转发组: {len(self.state.get('pairings', []))}  活跃流: {self.state.get('streams', 0)}")
         selected = self._selected_pairing_payload()
         if selected:
             detail = f"当前转发: {selected.get('target_name')}  本地 {selected.get('local_port')} -> 远程 {selected.get('remote_port')}  状态: {selected.get('status')}"
@@ -318,7 +319,16 @@ class TunnelUI:
                     if self.state.get("exit_reason"):
                         self.status_text.set_text(self.state.get("exit_reason"))
                         raise urwid.ExitMainLoop()
-                    self.status_text.set_text("界面已刷新")
+                    if self.state.get("connected"):
+                        notice = str(self.state.get("connection_notice", "")).strip()
+                        if notice:
+                            self.status_text.set_text(notice)
+                        elif self.state.get("can_open_tunnels"):
+                            self.status_text.set_text("已连接服务器，可发起转发")
+                        else:
+                            self.status_text.set_text("已连接服务器，但当前登录密钥仅允许被转发")
+                    else:
+                        self.status_text.set_text(self.state.get("connection_error") or "未连接到服务器")
                     self.last_auto_refresh = time.time()
                 else:
                     self.status_text.set_text(str(result))
@@ -359,4 +369,6 @@ def build_socket_control(config_path: str | Path):
     else:
         endpoint = config.get("client", {}).get("control_socket", "/tmp/relay_tunnel_control.sock")
     return SocketControlClient(endpoint)
+
+
 
