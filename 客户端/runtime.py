@@ -1,5 +1,4 @@
-﻿
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import base64
 import os
@@ -30,9 +29,14 @@ from shared.protocol import FramedSocket, SecureChannel
 
 
 @dataclass
-class Pairing:
+class RemoteProfile:
     target_name: str
     remote_secret: str
+
+
+@dataclass
+class Pairing:
+    target_name: str
     local_port: int
     remote_port: int
     auto_connect: bool = True
@@ -69,6 +73,9 @@ class RuntimeControlProxy:
 
     def list_clients(self) -> dict[str, Any]:
         return self.runtime.fetch_remote_clients()
+
+    def save_remote(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.runtime.save_remote(payload)
 
     def save_pairing(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.runtime.save_pairing(payload)
@@ -128,6 +135,8 @@ class ControlServer:
                     framed.send_json({"ok": True, "data": self.runtime.get_state()})
                 elif action == "list_clients":
                     framed.send_json({"ok": True, "data": self.runtime.fetch_remote_clients()})
+                elif action == "save_remote":
+                    framed.send_json(self.runtime.save_remote(payload))
                 elif action == "save_pairing":
                     framed.send_json(self.runtime.save_pairing(payload))
                 elif action == "delete_pairing":
@@ -172,6 +181,9 @@ class SocketControlClient:
     def list_clients(self) -> dict[str, Any]:
         return self._request("list_clients")["data"]
 
+    def save_remote(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("save_remote", payload)
+
     def save_pairing(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("save_pairing", payload)
 
@@ -209,13 +221,11 @@ class ClientRuntime:
         self.stop_event = threading.Event()
         self.connected = threading.Event()
         self.channel: SecureChannel | None = None
+        self.channel_lock = threading.Lock()
         self.state_lock = threading.RLock()
         self.connection_generation = 0
-        self.pairings: list[Pairing] = []
-        for item in self.config.get("pairings", []):
-            pairing = Pairing(**item)
-            pairing.desired_active = bool(pairing.auto_connect)
-            self.pairings.append(pairing)
+        self.remote_profiles = self._load_remote_profiles()
+        self.pairings = self._load_pairings()
         self.remote_clients: list[dict[str, Any]] = []
         self.listeners: dict[str, socket.socket] = {}
         self.streams: dict[str, StreamState] = {}
@@ -226,6 +236,46 @@ class ClientRuntime:
         self.remote_clients_refreshing = threading.Event()
         self.remote_clients_requested_at = 0.0
         self.remote_clients_updated_at = 0.0
+
+    def _load_remote_profiles(self) -> list[RemoteProfile]:
+        remotes: dict[str, RemoteProfile] = {}
+        for item in self.config.get("remotes", []):
+            target_name = str(item.get("target_name", "")).strip()
+            remote_secret = str(item.get("remote_secret", "")).strip()
+            if target_name:
+                remotes[target_name] = RemoteProfile(target_name=target_name, remote_secret=remote_secret)
+        for item in self.config.get("pairings", []):
+            target_name = str(item.get("target_name", "")).strip()
+            remote_secret = str(item.get("remote_secret", "")).strip()
+            if target_name and remote_secret and target_name not in remotes:
+                remotes[target_name] = RemoteProfile(target_name=target_name, remote_secret=remote_secret)
+        return list(remotes.values())
+
+    def _load_pairings(self) -> list[Pairing]:
+        source = self.config.get("forwards")
+        if not isinstance(source, list):
+            source = self.config.get("pairings", [])
+        pairings: list[Pairing] = []
+        for item in source:
+            target_name = str(item.get("target_name", "")).strip()
+            local_port = int(item.get("local_port", 0) or 0)
+            remote_port = int(item.get("remote_port", 0) or 0)
+            if not target_name or local_port <= 0 or remote_port <= 0:
+                continue
+            pairing = Pairing(target_name=target_name, local_port=local_port, remote_port=remote_port, auto_connect=bool(item.get("auto_connect", True)))
+            pairing.desired_active = bool(pairing.auto_connect)
+            pairings.append(pairing)
+        return pairings
+
+    def _find_remote_profile(self, target_name: str) -> RemoteProfile | None:
+        for remote in self.remote_profiles:
+            if remote.target_name == target_name:
+                return remote
+        return None
+
+    def _remote_secret_for_target(self, target_name: str) -> str:
+        remote = self._find_remote_profile(target_name)
+        return remote.remote_secret if remote else ""
 
     def _build_client_tls_context(self) -> ssl.SSLContext:
         context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
@@ -253,6 +303,7 @@ class ClientRuntime:
         if not cert_der:
             raise ssl.SSLError("server did not provide a TLS certificate")
         self._pin_server_fingerprint(certificate_fingerprint(cert_der))
+
     def _build_control_endpoint(self):
         if os.name == "nt":
             return ("127.0.0.1", int(self.config.get("client", {}).get("control_port", 4051)))
@@ -275,7 +326,6 @@ class ClientRuntime:
             self.control_server.start()
         threading.Thread(target=self._connection_supervisor, daemon=True, name="server-link").start()
         threading.Thread(target=self._pairing_rebuilder_loop, daemon=True, name="pairing-rebuilder").start()
-        threading.Thread(target=self._remote_clients_refresh_loop, daemon=True, name="clients-refresh").start()
 
     def run_forever(self) -> None:
         self.start(with_control=True)
@@ -335,11 +385,12 @@ class ClientRuntime:
         return channel.recv()
 
     def _send(self, payload: dict[str, Any]) -> None:
-        with self.state_lock:
-            channel = self.channel
-        if not channel:
-            raise ConnectionError("server offline")
-        channel.send(payload)
+        with self.channel_lock:
+            with self.state_lock:
+                channel = self.channel
+            if not channel:
+                raise ConnectionError("server offline")
+            channel.send(payload)
 
     def _heartbeat_loop(self, generation: int) -> None:
         while self.connected.is_set() and not self.stop_event.is_set():
@@ -351,7 +402,6 @@ class ClientRuntime:
             except Exception:
                 return
             time.sleep(5)
-
     def _pairing_key(self, target_name: str, local_port: int, remote_port: int) -> str:
         return f"{target_name}:{local_port}:{remote_port}"
 
@@ -370,10 +420,16 @@ class ClientRuntime:
     def get_state(self) -> dict[str, Any]:
         self.request_remote_clients_refresh()
         with self.state_lock:
-            pairings = [{"target_name": p.target_name, "remote_secret": p.remote_secret, "local_port": p.local_port, "remote_port": p.remote_port, "auto_connect": p.auto_connect, "tunnel_id": p.tunnel_id, "status": p.status, "last_error": p.last_error, "desired_active": p.desired_active} for p in self.pairings]
+            connected = self.connected.is_set() or self.channel is not None
             streams = len(self.streams)
             remote_clients = list(self.remote_clients)
-        return {"client": self.name, "connected": self.connected.is_set(), "server": f"{self.server_host}:{self.server_port}", "remote_clients": remote_clients, "pairings": pairings, "streams": streams, "exit_reason": self.exit_reason, "clients_updated_at": self.remote_clients_updated_at, "clients_refreshing": self.remote_clients_refreshing.is_set(), "clients_requested_at": self.remote_clients_requested_at}
+            counts: dict[str, int] = {}
+            pairings = []
+            for pairing in self.pairings:
+                counts[pairing.target_name] = counts.get(pairing.target_name, 0) + 1
+                pairings.append({"target_name": pairing.target_name, "local_port": pairing.local_port, "remote_port": pairing.remote_port, "auto_connect": pairing.auto_connect, "tunnel_id": pairing.tunnel_id, "status": pairing.status, "last_error": pairing.last_error, "desired_active": pairing.desired_active, "secret_configured": bool(self._remote_secret_for_target(pairing.target_name))})
+            remotes = [{"target_name": remote.target_name, "remote_secret": remote.remote_secret, "secret_configured": bool(remote.remote_secret), "forward_count": counts.get(remote.target_name, 0)} for remote in self.remote_profiles]
+        return {"client": self.name, "connected": connected, "server": f"{self.server_host}:{self.server_port}", "remote_clients": remote_clients, "remotes": remotes, "pairings": pairings, "streams": streams, "exit_reason": self.exit_reason, "clients_updated_at": self.remote_clients_updated_at, "clients_refreshing": self.remote_clients_refreshing.is_set(), "clients_requested_at": self.remote_clients_requested_at}
 
     def request_remote_clients_refresh(self, force: bool = False) -> None:
         if not self.connected.is_set():
@@ -395,14 +451,33 @@ class ClientRuntime:
         self.request_remote_clients_refresh(force=True)
         return {"clients": list(self.remote_clients), "updated_at": self.remote_clients_updated_at}
 
+    def save_remote(self, payload: dict[str, Any]) -> dict[str, Any]:
+        target_name = str(payload.get("target_name", "")).strip()
+        remote_secret = str(payload.get("remote_secret", "")).strip()
+        if not target_name or not remote_secret:
+            return {"ok": False, "message": "invalid remote fields"}
+        with self.state_lock:
+            remote = self._find_remote_profile(target_name)
+            if remote:
+                remote.remote_secret = remote_secret
+            else:
+                self.remote_profiles.append(RemoteProfile(target_name=target_name, remote_secret=remote_secret))
+        self._persist_config()
+        return {"ok": True, "message": "remote saved"}
+
     def save_pairing(self, payload: dict[str, Any]) -> dict[str, Any]:
-        pairing = Pairing(target_name=str(payload.get("target_name", "")).strip(), remote_secret=str(payload.get("remote_secret", "")).strip(), local_port=int(payload.get("local_port", 0)), remote_port=int(payload.get("remote_port", 0)), auto_connect=bool(payload.get("auto_connect", True)))
-        if not pairing.target_name or not pairing.remote_secret or pairing.local_port <= 0 or pairing.remote_port <= 0:
-            return {"ok": False, "message": "invalid pairing fields"}
+        target_name = str(payload.get("target_name", "")).strip()
+        local_port = int(payload.get("local_port", 0) or 0)
+        remote_port = int(payload.get("remote_port", 0) or 0)
+        auto_connect = bool(payload.get("auto_connect", True))
+        if not target_name or local_port <= 0 or remote_port <= 0:
+            return {"ok": False, "message": "invalid forward fields"}
+        if not self._remote_secret_for_target(target_name):
+            return {"ok": False, "message": "remote secret not configured"}
+        pairing = Pairing(target_name=target_name, local_port=local_port, remote_port=remote_port, auto_connect=auto_connect)
         with self.state_lock:
             existing = self._find_pairing(pairing.target_name, pairing.local_port, pairing.remote_port)
             if existing:
-                existing.remote_secret = pairing.remote_secret
                 existing.auto_connect = pairing.auto_connect
                 existing.desired_active = existing.desired_active or pairing.auto_connect
                 existing.status = "saved"
@@ -410,25 +485,25 @@ class ClientRuntime:
             else:
                 pairing.desired_active = pairing.auto_connect
                 self.pairings.append(pairing)
-        self._persist_pairings()
-        return {"ok": True, "message": "saved"}
+        self._persist_config()
+        return {"ok": True, "message": "forward saved"}
 
     def delete_pairing(self, target_name: str, local_port: int, remote_port: int) -> dict[str, Any]:
         with self.state_lock:
             pairing = self._find_pairing(target_name, local_port, remote_port)
             if not pairing:
-                return {"ok": False, "message": "pairing not found"}
+                return {"ok": False, "message": "forward not found"}
         self.disconnect_pairing(target_name, local_port, remote_port)
         with self.state_lock:
             self.pairings = [item for item in self.pairings if item is not pairing]
-        self._persist_pairings()
-        return {"ok": True, "message": "deleted"}
+        self._persist_config()
+        return {"ok": True, "message": "forward deleted"}
 
     def connect_pairing(self, target_name: str, local_port: int, remote_port: int) -> dict[str, Any]:
         with self.state_lock:
             pairing = self._find_pairing(target_name, local_port, remote_port)
             if not pairing:
-                return {"ok": False, "message": "pairing not found"}
+                return {"ok": False, "message": "forward not found"}
             pairing.desired_active = True
             pairing.reconnect_at = 0.0
         try:
@@ -445,7 +520,7 @@ class ClientRuntime:
         with self.state_lock:
             pairing = self._find_pairing(target_name, local_port, remote_port)
             if not pairing:
-                return {"ok": False, "message": "pairing not found"}
+                return {"ok": False, "message": "forward not found"}
             pairing.desired_active = False
             pairing.reconnect_at = 0.0
             tunnel_id = pairing.tunnel_id
@@ -462,8 +537,10 @@ class ClientRuntime:
             pairing.last_request_id = None
         return {"ok": True, "message": "stopped"}
 
-    def _persist_pairings(self) -> None:
-        self.config["pairings"] = [{"target_name": item.target_name, "remote_secret": item.remote_secret, "local_port": item.local_port, "remote_port": item.remote_port, "auto_connect": item.auto_connect} for item in self.pairings]
+    def _persist_config(self) -> None:
+        self.config["remotes"] = [{"target_name": item.target_name, "remote_secret": item.remote_secret} for item in self.remote_profiles]
+        self.config["forwards"] = [{"target_name": item.target_name, "local_port": item.local_port, "remote_port": item.remote_port, "auto_connect": item.auto_connect} for item in self.pairings]
+        self.config.pop("pairings", None)
         save_yaml(self.config_path, self.config)
 
     def _mark_desired_pairings_pending(self) -> None:
@@ -493,15 +570,6 @@ class ClientRuntime:
                         pairing.reconnect_at = time.time() + self.reconnect_interval
             time.sleep(1)
 
-    def _remote_clients_refresh_loop(self) -> None:
-        while not self.stop_event.is_set():
-            try:
-                if self.connected.is_set():
-                    self.request_remote_clients_refresh()
-            except Exception:
-                pass
-            time.sleep(2)
-
     def _open_tunnel(self, pairing: Pairing) -> None:
         if not self.connected.is_set():
             raise ConnectionError("server offline")
@@ -515,8 +583,10 @@ class ClientRuntime:
             pairing.reconnect_at = time.time() + self.reconnect_interval
             self.pending_requests[request_id] = self._pairing_key(pairing.target_name, pairing.local_port, pairing.remote_port)
         proof_salt = generate_password_salt()
-        self._send({"type": "open_tunnel_request", "request_id": request_id, "target_name": pairing.target_name, "target_port": pairing.remote_port, "listen_port": pairing.local_port, "salt": salt, "timestamp": timestamp, "proof_salt": proof_salt, "proof": build_slow_proof(pairing.remote_secret, salt, timestamp, proof_salt)})
-
+        remote_secret = self._remote_secret_for_target(pairing.target_name)
+        if not remote_secret:
+            raise ConnectionError("remote secret not configured")
+        self._send({"type": "open_tunnel_request", "request_id": request_id, "target_name": pairing.target_name, "target_port": pairing.remote_port, "listen_port": pairing.local_port, "salt": salt, "timestamp": timestamp, "proof_salt": proof_salt, "proof": build_slow_proof(remote_secret, salt, timestamp, proof_salt)})
     def _handle_server_message(self, message: dict[str, Any]) -> None:
         msg_type = message.get("type")
         if msg_type == "pong":
@@ -700,7 +770,6 @@ class ClientRuntime:
         stream = self.streams.get(str(message.get("stream_id")))
         if stream:
             stream.ready.set()
-
     def _socket_reader(self, stream: StreamState) -> None:
         try:
             while not stream.closed.is_set():
@@ -829,7 +898,6 @@ class ClientRuntime:
             pass
         self.logger.info("stream %s closed: %s", stream_id, reason)
 
-
     def _handle_session_replaced(self, reason: str) -> None:
         self.logger.warning("session replaced: %s", reason)
         self.exit_reason = reason
@@ -855,6 +923,7 @@ class ClientRuntime:
                 pairing.last_request_id = None
                 pairing.desired_active = False
                 pairing.reconnect_at = 0.0
+
     def _handle_connection_loss(self, reason: str) -> None:
         if self.stop_event.is_set():
             return
@@ -891,15 +960,12 @@ class ClientRuntime:
                     pairing.status = "offline"
 
 
-
-
-
-
-
-
-
-
-
-
+def build_socket_control(config_path: str | Path):
+    config = load_yaml(config_path)
+    if os.name == "nt":
+        endpoint = ("127.0.0.1", int(config.get("client", {}).get("control_port", 4051)))
+    else:
+        endpoint = config.get("client", {}).get("control_socket", "/tmp/relay_tunnel_control.sock")
+    return SocketControlClient(endpoint)
 
 

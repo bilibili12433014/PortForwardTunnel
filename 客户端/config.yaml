@@ -16,9 +16,15 @@ client:
   max_resend_attempts: 3
 tls:
   server_fingerprint: C2:29:F7:2A:89:72:8F:02:2F:98:CE:1C:7F:F3:8F:FD:CF:8E:FB:FF:55:C8:CD:CA:28:E5:45:13:C0:FC:CA:83
-pairings:
+remotes:
 - target_name: node-b
-  remote_secret: change-this-b
+  remote_secret: change-this-
+forwards:
+- target_name: node-b
   local_port: 81
+  remote_port: 80
+  auto_connect: true
+- target_name: node-b
+  local_port: 82
   remote_port: 80
   auto_connect: true
