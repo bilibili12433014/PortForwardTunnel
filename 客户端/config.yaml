@@ -20,7 +20,7 @@ remotes:
 - target_name: node-b
   remote_secret: change-this-
 - target_name: node-c1
-  remote_secret: change-this-c
+  remote_secret: change-this-c1
 forwards:
 - target_name: node-b
   local_port: 81

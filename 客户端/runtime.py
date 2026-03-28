@@ -484,7 +484,7 @@ class ClientRuntime:
         target_name = str(payload.get("target_name", "")).strip()
         remote_secret = str(payload.get("remote_secret", "")).strip()
         if not target_name or not remote_secret:
-            return {"ok": False, "message": "invalid remote fields"}
+            return {"ok": False, "message": "客户端名称和密钥不能为空"}
         with self.state_lock:
             remote = self._find_remote_profile(target_name)
             if remote:
@@ -492,41 +492,84 @@ class ClientRuntime:
             else:
                 self.remote_profiles.append(RemoteProfile(target_name=target_name, remote_secret=remote_secret))
         self._persist_config()
-        return {"ok": True, "message": "remote saved"}
+        return {"ok": True, "message": "客户端密钥已保存", "target_name": target_name}
 
     def save_pairing(self, payload: dict[str, Any]) -> dict[str, Any]:
         target_name = str(payload.get("target_name", "")).strip()
         local_port = int(payload.get("local_port", 0) or 0)
         remote_port = int(payload.get("remote_port", 0) or 0)
         auto_connect = bool(payload.get("auto_connect", True))
+        original_target_name = str(payload.get("original_target_name", "")).strip()
+        original_local_port = int(payload.get("original_local_port", 0) or 0)
+        original_remote_port = int(payload.get("original_remote_port", 0) or 0)
+        editing = bool(payload.get("editing", False))
         if not target_name or local_port <= 0 or remote_port <= 0:
-            return {"ok": False, "message": "invalid forward fields"}
+            return {"ok": False, "message": "本地端口和远程端口必须是有效数字"}
+        if local_port > 65535 or remote_port > 65535:
+            return {"ok": False, "message": "端口必须在 1 到 65535 之间"}
         if not self._remote_secret_for_target(target_name):
-            return {"ok": False, "message": "remote secret not configured"}
+            return {"ok": False, "message": "请先保存此客户端密钥"}
+        if editing:
+            with self.state_lock:
+                pairing = self._find_pairing(original_target_name, original_local_port, original_remote_port)
+                if not pairing:
+                    return {"ok": False, "message": "未找到要更新的转发组"}
+                existing = self._find_pairing(target_name, local_port, remote_port)
+                if existing and existing is not pairing:
+                    return {"ok": False, "message": "该转发组已存在，请选择现有转发组后再修改"}
+                should_reconnect = pairing.desired_active
+                tunnel_id = pairing.tunnel_id
+            if tunnel_id:
+                self.disconnect_pairing(original_target_name, original_local_port, original_remote_port)
+            with self.state_lock:
+                pairing = self._find_pairing(original_target_name, original_local_port, original_remote_port)
+                if not pairing:
+                    return {"ok": False, "message": "转发组在更新前已被移除"}
+                pairing.target_name = target_name
+                pairing.local_port = local_port
+                pairing.remote_port = remote_port
+                pairing.auto_connect = auto_connect
+                pairing.desired_active = should_reconnect or auto_connect
+                pairing.tunnel_id = None
+                pairing.last_request_id = None
+                pairing.last_error = ""
+                if pairing.desired_active:
+                    if self.connected.is_set() and self.can_open_tunnels:
+                        pairing.status = "waiting_reconnect"
+                        pairing.reconnect_at = time.time()
+                    elif self.connected.is_set():
+                        pairing.status = "restricted"
+                        pairing.last_error = "权限受限：当前登录密钥仅允许被转发，不能发起转发"
+                        pairing.reconnect_at = 0.0
+                    else:
+                        pairing.status = "offline"
+                        pairing.reconnect_at = time.time() + self.reconnect_interval
+                else:
+                    pairing.status = "saved"
+                    pairing.reconnect_at = 0.0
+            self._persist_config()
+            return {"ok": True, "message": "转发组已更新", "target_name": target_name, "local_port": local_port, "remote_port": remote_port, "created": False, "updated": True}
         pairing = Pairing(target_name=target_name, local_port=local_port, remote_port=remote_port, auto_connect=auto_connect)
         with self.state_lock:
             existing = self._find_pairing(pairing.target_name, pairing.local_port, pairing.remote_port)
             if existing:
-                existing.auto_connect = pairing.auto_connect
-                existing.desired_active = existing.desired_active or pairing.auto_connect
-                existing.status = "saved"
-                existing.last_error = ""
-            else:
-                pairing.desired_active = pairing.auto_connect
-                self.pairings.append(pairing)
+                return {"ok": False, "message": "该转发组已存在，请从中间列表选择后再修改"}
+            pairing.desired_active = pairing.auto_connect
+            pairing.status = "saved"
+            self.pairings.append(pairing)
         self._persist_config()
-        return {"ok": True, "message": "forward saved"}
+        return {"ok": True, "message": "转发组已创建", "target_name": target_name, "local_port": local_port, "remote_port": remote_port, "created": True, "updated": False}
 
     def delete_pairing(self, target_name: str, local_port: int, remote_port: int) -> dict[str, Any]:
         with self.state_lock:
             pairing = self._find_pairing(target_name, local_port, remote_port)
             if not pairing:
-                return {"ok": False, "message": "forward not found"}
+                return {"ok": False, "message": "未找到转发组"}
         self.disconnect_pairing(target_name, local_port, remote_port)
         with self.state_lock:
             self.pairings = [item for item in self.pairings if item is not pairing]
         self._persist_config()
-        return {"ok": True, "message": "forward deleted"}
+        return {"ok": True, "message": "转发组已删除"}
 
     def connect_pairing(self, target_name: str, local_port: int, remote_port: int) -> dict[str, Any]:
         with self.state_lock:
@@ -558,7 +601,7 @@ class ClientRuntime:
         with self.state_lock:
             pairing = self._find_pairing(target_name, local_port, remote_port)
             if not pairing:
-                return {"ok": False, "message": "forward not found"}
+                return {"ok": False, "message": "未找到转发组"}
             pairing.desired_active = False
             pairing.reconnect_at = 0.0
             tunnel_id = pairing.tunnel_id
@@ -573,7 +616,7 @@ class ClientRuntime:
             pairing.status = "stopped"
             pairing.last_error = ""
             pairing.last_request_id = None
-        return {"ok": True, "message": "stopped"}
+        return {"ok": True, "message": "转发已断开"}
 
     def _persist_config(self) -> None:
         self.config["remotes"] = [{"target_name": item.target_name, "remote_secret": item.remote_secret} for item in self.remote_profiles]

@@ -13,6 +13,28 @@ import yaml
 from runtime import SocketControlClient
 
 
+class ClickableRow(urwid.WidgetWrap):
+    def __init__(self, widget: urwid.Widget, on_press, user_data=None, normal_attr=None, focus_attr="button_focus"):
+        self._on_press = on_press
+        self._user_data = user_data
+        super().__init__(urwid.AttrMap(widget, normal_attr, focus_attr))
+
+    def selectable(self):
+        return True
+
+    def keypress(self, size, key):
+        if key in ("enter", " "):
+            self._on_press(self, self._user_data)
+            return None
+        return key
+
+    def mouse_event(self, size, event, button, col, row, focus):
+        if button == 1 and event == "mouse press":
+            self._on_press(self, self._user_data)
+            return True
+        return False
+
+
 class TunnelUI:
     def __init__(self, control: Any):
         self.control = control
@@ -21,15 +43,17 @@ class TunnelUI:
         self.remotes: list[dict[str, Any]] = []
         self.selected_client: str = ""
         self.selected_pairing_key: str = ""
+        self.selection_mode = "none"
         self.status_text = urwid.Text("准备连接")
         self.summary_text = urwid.Text("")
         self.detail_text = urwid.Text("")
-        self.client_hint_text = urwid.Text("从左侧选择一个客户端后，在右侧配置密钥和转发。")
+        self.client_hint_text = urwid.Text("")
         self.remote_status_text = urwid.Text("")
-        self.forward_hint_text = urwid.Text("可为同一个客户端保存多组端口转发。")
+        self.forward_hint_text = urwid.Text("")
         self.selected_client_text = urwid.Text("目标客户端: -")
         self.client_list = urwid.SimpleFocusListWalker([])
         self.pairing_list = urwid.SimpleFocusListWalker([])
+        self.config_items = urwid.SimpleFocusListWalker([])
         self.secret_edit = urwid.Edit("远程主机密钥: ")
         self.local_port_edit = urwid.Edit("本地监听端口: ")
         self.remote_port_edit = urwid.Edit("远程转发端口: ")
@@ -48,6 +72,7 @@ class TunnelUI:
             ("selected", "black", "dark green"),
             ("table_header", "white,bold", "dark gray"),
         ]
+        self._set_idle_mode_texts()
         header = urwid.Pile([
             urwid.AttrMap(urwid.Padding(urwid.Text("转发隧道客户端", align="center"), left=1, right=1), "title"),
             urwid.Padding(self.summary_text, left=1, right=1),
@@ -72,19 +97,18 @@ class TunnelUI:
             self._action_button("刷新", self.refresh),
             self._action_button("保存密钥", self.save_remote),
             self._action_button("保存转发", self.save_pairing),
-            self._action_button("新建转发", self.new_pairing),
             self._action_button("连接转发", self.connect_pairing),
             self._action_button("断开转发", self.disconnect_pairing),
             self._action_button("删除转发", self.delete_pairing),
         ]
-        return urwid.GridFlow(buttons, 14, 1, 0, "left")
+        return urwid.GridFlow(buttons, 18, 1, 0, "left")
 
     def _build_forward_panel(self):
         header = urwid.AttrMap(
             urwid.Columns([
-                (14, urwid.Text("客户端名称")),
-                (16, urwid.Text("端口(本地->远程)")),
-                urwid.Text("状态"),
+                (12, urwid.Text("客户端名称")),
+                (10, urwid.Text("本地->远程")),
+                (16, urwid.Text("状态")),
             ], dividechars=1),
             "table_header",
         )
@@ -95,27 +119,74 @@ class TunnelUI:
         ])
 
     def _build_config_panel(self):
-        return urwid.ListBox(
-            urwid.SimpleFocusListWalker([
-                self.client_hint_text,
-                urwid.Divider(),
+        self._rebuild_config_panel()
+        return urwid.ListBox(self.config_items)
+
+    def _action_button(self, label: str, handler):
+        button = urwid.Button(label, on_press=handler)
+        return urwid.AttrMap(urwid.Padding(button, align="left", width=18), "button", focus_map="button_focus")
+
+    def _section_title(self, text: str):
+        return urwid.AttrMap(urwid.Text(text), "table_header")
+
+    def _set_idle_mode_texts(self) -> None:
+        self.selection_mode = "none"
+        self.client_hint_text.set_text("从左侧选择一个客户端以设置密钥和新增转发，或从中间选择一个转发组进行编辑。")
+        self.forward_hint_text.set_text("保存转发会根据当前选中内容自动新增或更新。")
+        self.selected_client_text.set_text("目标客户端: -")
+        self.remote_status_text.set_text("请先从左侧选择一个客户端")
+
+    def _set_client_mode_texts(self, client_name: str) -> None:
+        self.selection_mode = "client"
+        self.selected_client_text.set_text(f"目标客户端: {client_name}")
+        self.client_hint_text.set_text(f"已选择客户端 {client_name}，这里可以设置该客户端密钥并新增转发。")
+        self.forward_hint_text.set_text("填写端口后点击“保存转发”即可新增一条转发；若已存在会直接提示。")
+
+    def _set_pairing_mode_texts(self, pairing: dict[str, Any]) -> None:
+        self.selection_mode = "pairing"
+        self.selected_client_text.set_text(f"目标客户端: {pairing.get('target_name', '-')}")
+        self.client_hint_text.set_text("已选择转发组，配置区当前只编辑这条转发。")
+        self.forward_hint_text.set_text("点击“保存转发”会更新当前选中的转发组。")
+
+    def _rebuild_config_panel(self) -> None:
+        items: list[Any] = [self.client_hint_text, urwid.Divider()]
+        if self.selection_mode == "client":
+            items.extend([
                 self.selected_client_text,
+                self._section_title("密钥设置"),
                 self.remote_status_text,
                 self.secret_edit,
                 urwid.Divider(),
+                self._section_title("转发设置"),
                 self.forward_hint_text,
                 self.local_port_edit,
                 self.remote_port_edit,
                 self.auto_connect,
             ])
-        )
-
-    def _action_button(self, label: str, handler):
-        button = urwid.Button(label, on_press=handler)
-        return urwid.AttrMap(urwid.Padding(button, align="left", width=len(label) + 4), "button", focus_map="button_focus")
+        elif self.selection_mode == "pairing":
+            items.extend([
+                self.selected_client_text,
+                self._section_title("转发设置"),
+                self.forward_hint_text,
+                self.local_port_edit,
+                self.remote_port_edit,
+                self.auto_connect,
+            ])
+        else:
+            items.extend([
+                self.selected_client_text,
+                self.forward_hint_text,
+            ])
+        self.config_items[:] = items
 
     def _pairing_key(self, pairing: dict[str, Any]) -> str:
         return f"{pairing.get('target_name', '')}:{pairing.get('local_port', 0)}:{pairing.get('remote_port', 0)}"
+
+    def _display_status(self, status: str) -> str:
+        value = str(status or "")
+        if value == "waiting_reconnect":
+            return "reconnecting"
+        return value
 
     def _remote_for(self, client_name: str) -> dict[str, Any] | None:
         for remote in self.remotes:
@@ -123,28 +194,62 @@ class TunnelUI:
                 return remote
         return None
 
-    def _selected_pairing_payload(self):
+    def _selected_pairing_payload(self) -> dict[str, Any] | None:
         for pairing in self.state.get("pairings", []):
             if self._pairing_key(pairing) == self.selected_pairing_key:
                 return pairing
         return None
 
-    def _selected_client_name(self) -> str:
-        payload = self._selected_pairing_payload()
-        if payload:
-            return str(payload.get("target_name", ""))
-        return self.selected_client
+    def _read_remote_payload(self) -> dict[str, Any]:
+        return {"target_name": self.selected_client, "remote_secret": self.secret_edit.edit_text.strip()}
 
-    def _read_remote_payload(self):
-        return {"target_name": self._selected_client_name(), "remote_secret": self.secret_edit.edit_text.strip()}
+    def _parse_port(self, value: str, label: str) -> int:
+        text = value.strip()
+        if not text:
+            raise ValueError(f"{label}不能为空")
+        if not text.isdigit():
+            raise ValueError(f"{label}必须是数字")
+        port = int(text)
+        if port < 1 or port > 65535:
+            raise ValueError(f"{label}必须在 1 到 65535 之间")
+        return port
 
-    def _read_pairing_payload(self):
+    def _read_new_pairing_payload(self) -> dict[str, Any]:
         return {
-            "target_name": self._selected_client_name(),
-            "local_port": int(self.local_port_edit.edit_text.strip() or 0),
-            "remote_port": int(self.remote_port_edit.edit_text.strip() or 0),
+            "target_name": self.selected_client,
+            "local_port": self._parse_port(self.local_port_edit.edit_text, "本地监听端口"),
+            "remote_port": self._parse_port(self.remote_port_edit.edit_text, "远程转发端口"),
             "auto_connect": self.auto_connect.get_state(),
         }
+
+    def _read_edit_pairing_payload(self) -> dict[str, Any] | None:
+        pairing = self._selected_pairing_payload()
+        if not pairing:
+            return None
+        return {
+            "target_name": str(pairing.get("target_name", "")),
+            "local_port": self._parse_port(self.local_port_edit.edit_text, "本地监听端口"),
+            "remote_port": self._parse_port(self.remote_port_edit.edit_text, "远程转发端口"),
+            "auto_connect": self.auto_connect.get_state(),
+            "editing": True,
+            "original_target_name": str(pairing.get("target_name", "")),
+            "original_local_port": int(pairing.get("local_port", 0) or 0),
+            "original_remote_port": int(pairing.get("remote_port", 0) or 0),
+        }
+
+    def _clear_forward_inputs(self) -> None:
+        self.local_port_edit.edit_text = ""
+        self.remote_port_edit.edit_text = ""
+        self.auto_connect.set_state(True)
+
+    def _ensure_selection_state(self) -> None:
+        pairing = self._selected_pairing_payload()
+        if self.selection_mode == "pairing" and not pairing:
+            self.selected_pairing_key = ""
+            if self.selected_client:
+                self._set_client_mode_texts(self.selected_client)
+            else:
+                self._set_idle_mode_texts()
 
     def _run_async(self, kind: str, func, *args):
         def worker():
@@ -165,66 +270,79 @@ class TunnelUI:
         self._run_async("refresh", self._fetch_snapshot)
 
     def save_remote(self, *_args):
-        if not self._selected_client_name():
-            self.status_text.set_text("请先选择服务器客户端")
+        if self.selection_mode != "client" or not self.selected_client:
+            self.status_text.set_text("请先在左侧选择服务器客户端，再保存该客户端密钥")
             return
         self.status_text.set_text("保存密钥中...")
         self._run_async("action", self.control.save_remote, self._read_remote_payload())
 
     def save_pairing(self, *_args):
-        if not self._selected_client_name():
-            self.status_text.set_text("请先选择服务器客户端")
+        if self.selection_mode == "client":
+            if not self.selected_client:
+                self.status_text.set_text("请先选择服务器客户端")
+                return
+            try:
+                payload = self._read_new_pairing_payload()
+            except ValueError as exc:
+                self.status_text.set_text(str(exc))
+                return
+            self.status_text.set_text("保存转发中...")
+            self._run_async("save_pairing_create", self.control.save_pairing, payload)
             return
-        self.status_text.set_text("保存转发中...")
-        self._run_async("action", self.control.save_pairing, self._read_pairing_payload())
+        if self.selection_mode == "pairing":
+            try:
+                payload = self._read_edit_pairing_payload()
+            except ValueError as exc:
+                self.status_text.set_text(str(exc))
+                return
+            if not payload:
+                self.status_text.set_text("请先从中间列表选择转发组")
+                return
+            self.status_text.set_text("更新转发中...")
+            self._run_async("save_pairing_edit", self.control.save_pairing, payload)
+            return
+        self.status_text.set_text("请先选择服务器客户端或转发组")
 
     def connect_pairing(self, *_args):
-        payload = self._selected_pairing_payload() or self._read_pairing_payload()
+        payload = self._selected_pairing_payload()
+        if not payload:
+            self.status_text.set_text("请先从中间列表选择转发组")
+            return
         self.status_text.set_text("连接转发中...")
         self._run_async("action", self.control.connect_pairing, payload)
 
     def disconnect_pairing(self, *_args):
-        payload = self._selected_pairing_payload() or self._read_pairing_payload()
+        payload = self._selected_pairing_payload()
+        if not payload:
+            self.status_text.set_text("请先从中间列表选择转发组")
+            return
         self.status_text.set_text("断开转发中...")
         self._run_async("action", self.control.disconnect_pairing, payload)
 
     def delete_pairing(self, *_args):
-        payload = self._selected_pairing_payload() or self._read_pairing_payload()
+        payload = self._selected_pairing_payload()
+        if not payload:
+            self.status_text.set_text("请先从中间列表选择转发组")
+            return
         self.status_text.set_text("删除转发中...")
         self._run_async("action", self.control.delete_pairing, payload)
-
-    def new_pairing(self, *_args):
-        self.selected_pairing_key = ""
-        self.local_port_edit.edit_text = ""
-        self.remote_port_edit.edit_text = ""
-        self.auto_connect.set_state(True)
-        self.forward_hint_text.set_text("正在为当前客户端新增一条转发。")
-        self._render()
 
     def select_client(self, _button, client_name: str):
         self.selected_client = client_name
         self.selected_pairing_key = ""
         remote = self._remote_for(client_name) or {}
-        self.selected_client_text.set_text(f"目标客户端: {client_name}")
         self.secret_edit.edit_text = str(remote.get("remote_secret", ""))
-        self.local_port_edit.edit_text = ""
-        self.remote_port_edit.edit_text = ""
-        self.auto_connect.set_state(True)
-        self.client_hint_text.set_text(f"已选择客户端 {client_name}，先保存密钥，再添加多条转发。")
-        self.forward_hint_text.set_text("正在为当前客户端新增一条转发。")
+        self._clear_forward_inputs()
+        self._set_client_mode_texts(client_name)
         self._render()
 
     def select_pairing(self, _button, pairing: dict[str, Any]):
         self.selected_pairing_key = self._pairing_key(pairing)
         self.selected_client = str(pairing.get("target_name", ""))
-        remote = self._remote_for(self.selected_client) or {}
-        self.selected_client_text.set_text(f"目标客户端: {self.selected_client}")
-        self.secret_edit.edit_text = str(remote.get("remote_secret", ""))
         self.local_port_edit.edit_text = str(pairing.get("local_port", ""))
         self.remote_port_edit.edit_text = str(pairing.get("remote_port", ""))
         self.auto_connect.set_state(bool(pairing.get("auto_connect", False)))
-        self.client_hint_text.set_text(f"已加载 {self.selected_client} 的转发配置。")
-        self.forward_hint_text.set_text("可以直接连接、断开、修改或删除当前转发。")
+        self._set_pairing_mode_texts(pairing)
         self._render()
 
     def _client_row(self, client: dict[str, Any]):
@@ -233,29 +351,27 @@ class TunnelUI:
         online = "在线" if client.get("online") else "离线"
         secret = "已配密钥" if remote.get("secret_configured") else "未配密钥"
         count = f"转发 {remote.get('forward_count', 0)}"
-        button = urwid.Button(name, on_press=self.select_client, user_data=name)
         row = urwid.Columns([
-            (14, urwid.AttrMap(urwid.Padding(button, align="left", width=min(max(len(name) + 4, 10), 14)), "button", focus_map="button_focus")),
-            (8, urwid.Text(online)),
-            (10, urwid.Text(secret)),
-            urwid.Text(count),
+            (11, urwid.Text(name, wrap="clip")),
+            (4, urwid.Text(online, wrap="clip")),
+            (7, urwid.Text(secret, wrap="clip")),
+            urwid.Text(count, wrap="clip"),
         ], dividechars=1)
-        if self.selected_client == name:
-            return urwid.AttrMap(row, "selected")
-        return row
+        selected = self.selected_client == name
+        return ClickableRow(row, self.select_client, name, normal_attr="selected" if selected else None, focus_attr="selected" if selected else None)
 
     def _pairing_row(self, pairing: dict[str, Any]):
         key = self._pairing_key(pairing)
         name = str(pairing.get("target_name", ""))
         ports = f"{pairing.get('local_port')}->{pairing.get('remote_port')}"
-        button = urwid.Button(f"{name:<12}{ports:<16}", on_press=self.select_pairing, user_data=pairing)
+        status = self._display_status(str(pairing.get("status", "")))
         row = urwid.Columns([
-            (31, urwid.AttrMap(urwid.Padding(button, align="left", width=31), "button", focus_map="button_focus")),
-            urwid.Text(str(pairing.get("status", ""))),
+            (12, urwid.Text(name, wrap="clip")),
+            (10, urwid.Text(ports, wrap="clip")),
+            (16, urwid.Text(status, wrap="clip")),
         ], dividechars=1)
-        if self.selected_pairing_key == key:
-            return urwid.AttrMap(row, "selected")
-        return row
+        selected = self.selected_pairing_key == key
+        return ClickableRow(row, self.select_pairing, pairing, normal_attr="selected" if selected else None, focus_attr="selected" if selected else None)
 
     def _clients_status_text(self) -> str:
         if not self.state.get("connected"):
@@ -268,6 +384,7 @@ class TunnelUI:
         return "等待首次列表刷新"
 
     def _render(self):
+        self._ensure_selection_state()
         self.client_list.clear()
         if self.clients:
             for client in self.clients:
@@ -280,23 +397,24 @@ class TunnelUI:
                 self.pairing_list.append(self._pairing_row(pairing))
         else:
             self.pairing_list.append(urwid.Text("暂无转发组"))
-        remote = self._remote_for(self._selected_client_name() or self.selected_client) or {}
-        if self._selected_client_name():
+        remote = self._remote_for(self.selected_client) or {}
+        if self.selection_mode == "client" and self.selected_client:
             secret_status = "已配置远程主机密钥" if remote.get("secret_configured") else "尚未配置远程主机密钥"
             self.remote_status_text.set_text(secret_status)
-        else:
+        elif self.selection_mode == "none":
             self.remote_status_text.set_text("请先从左侧选择一个客户端")
+        self._rebuild_config_panel()
         connected = "已连接" if self.state.get("connected") else "未连接"
         permission = "可发起转发" if self.state.get("can_open_tunnels") else ("仅允许被转发" if self.state.get("connected") else "未登录")
         self.summary_text.set_text(f"当前客户端: {self.state.get('client', '-')}  服务器: {self.state.get('server', '-')}  状态: {connected}  权限: {permission}  服务器客户端: {len(self.clients)}  转发组: {len(self.state.get('pairings', []))}  活跃流: {self.state.get('streams', 0)}")
         selected = self._selected_pairing_payload()
         if selected:
-            detail = f"当前转发: {selected.get('target_name')}  本地 {selected.get('local_port')} -> 远程 {selected.get('remote_port')}  状态: {selected.get('status')}"
+            detail = f"当前转发: {selected.get('target_name')}  本地 {selected.get('local_port')} -> 远程 {selected.get('remote_port')}  状态: {self._display_status(selected.get('status'))}"
             if selected.get("last_error"):
                 detail += f"  错误: {selected.get('last_error')}"
             self.detail_text.set_text(detail)
-        elif self._selected_client_name():
-            self.detail_text.set_text(f"当前客户端: {self._selected_client_name()}  已配置转发数: {remote.get('forward_count', 0)}")
+        elif self.selected_client:
+            self.detail_text.set_text(f"当前客户端: {self.selected_client}  已配置转发数: {remote.get('forward_count', 0)}")
         else:
             self.detail_text.set_text(self._clients_status_text())
 
@@ -313,8 +431,6 @@ class TunnelUI:
                     self.state = result
                     self.clients = list(result.get("remote_clients", []))
                     self.remotes = list(result.get("remotes", []))
-                    if self.selected_client and not any(item.get("name") == self.selected_client for item in self.clients):
-                        self.selected_client = self.selected_client
                     self._render()
                     if self.state.get("exit_reason"):
                         self.status_text.set_text(self.state.get("exit_reason"))
@@ -332,6 +448,25 @@ class TunnelUI:
                     self.last_auto_refresh = time.time()
                 else:
                     self.status_text.set_text(str(result))
+            elif kind == "save_pairing_create":
+                if ok and isinstance(result, dict):
+                    self.status_text.set_text(result.get("message", "完成"))
+                    if result.get("ok"):
+                        self._clear_forward_inputs()
+                else:
+                    self.status_text.set_text(str(result))
+                self.refresh_inflight = False
+                self.refresh()
+            elif kind == "save_pairing_edit":
+                if ok and isinstance(result, dict):
+                    self.status_text.set_text(result.get("message", "完成"))
+                    if result.get("ok"):
+                        self.selected_pairing_key = f"{result.get('target_name', '')}:{result.get('local_port', 0)}:{result.get('remote_port', 0)}"
+                        self.selected_client = str(result.get("target_name", self.selected_client))
+                else:
+                    self.status_text.set_text(str(result))
+                self.refresh_inflight = False
+                self.refresh()
             elif kind == "action":
                 if ok and isinstance(result, dict):
                     self.status_text.set_text(result.get("message", "完成"))
@@ -369,6 +504,3 @@ def build_socket_control(config_path: str | Path):
     else:
         endpoint = config.get("client", {}).get("control_socket", "/tmp/relay_tunnel_control.sock")
     return SocketControlClient(endpoint)
-
-
-
