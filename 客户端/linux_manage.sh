@@ -1,14 +1,25 @@
-﻿#!/usr/bin/env bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$BASE_DIR/.." && pwd)"
-PYTHON_BIN="${PYTHON_BIN:-python3}"
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
+MAIN_FILE="$BASE_DIR/main.py"
+CONFIG_FILE="$BASE_DIR/config.yaml"
+LOG_FILE="$BASE_DIR/client.log"
 SERVICE_NAME="relay-tunnel-client"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 TMUX_SESSION="relay-tunnel-ui"
 
+require_python() {
+  if [ -z "$PYTHON_BIN" ] || [ ! -x "$PYTHON_BIN" ]; then
+    echo "python3 was not found"
+    exit 1
+  fi
+}
+
 install_service() {
+  require_python
   sudo tee "$SERVICE_FILE" >/dev/null <<EOF
 [Unit]
 Description=Relay Tunnel Client
@@ -17,7 +28,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=$ROOT_DIR
-ExecStart=$PYTHON_BIN $ROOT_DIR/客户端/main.py --daemon --config $ROOT_DIR/客户端/config.yaml
+ExecStart=$PYTHON_BIN $MAIN_FILE --daemon --config $CONFIG_FILE
 Restart=always
 RestartSec=3
 User=$(id -un)
@@ -29,25 +40,72 @@ EOF
   sudo systemctl enable --now "$SERVICE_NAME"
 }
 
-start_service() { sudo systemctl start "$SERVICE_NAME"; }
-stop_service() { sudo systemctl stop "$SERVICE_NAME"; }
-restart_service() { sudo systemctl restart "$SERVICE_NAME"; }
-status_service() { sudo systemctl status "$SERVICE_NAME" --no-pager; }
+service_installed() {
+  [ -f "$SERVICE_FILE" ]
+}
+
+require_service_installed() {
+  if service_installed; then
+    return 0
+  fi
+  echo "Service is not installed yet. Run: bash $0 install"
+  exit 1
+}
+
+start_service() {
+  require_service_installed
+  sudo systemctl start "$SERVICE_NAME"
+}
+
+stop_service() {
+  require_service_installed
+  sudo systemctl stop "$SERVICE_NAME"
+}
+
+restart_service() {
+  require_service_installed
+  sudo systemctl restart "$SERVICE_NAME"
+}
+
+status_service() {
+  if ! service_installed; then
+    echo "Service is not installed yet. Run: bash $0 install"
+    return 0
+  fi
+  sudo systemctl status "$SERVICE_NAME" --no-pager
+}
+
+start_ui_session() {
+  tmux new-session -d -s "$TMUX_SESSION" "\"$PYTHON_BIN\" \"$MAIN_FILE\" --ui --config \"$CONFIG_FILE\"; status=\$?; echo; echo UI exited with status \$status; echo Press Enter to close this pane; read -r _"
+}
+
+session_pane_dead() {
+  [ "$(tmux display-message -p -t "$TMUX_SESSION" "#{pane_dead}" 2>/dev/null || echo 0)" = "1" ]
+}
 
 attach_ui() {
+  require_python
   if ! command -v tmux >/dev/null 2>&1; then
-    echo "tmux 未安装"
+    echo "tmux is not installed"
     exit 1
   fi
   if tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
-    tmux attach -t "$TMUX_SESSION"
+    if session_pane_dead; then
+      tmux kill-session -t "$TMUX_SESSION" >/dev/null 2>&1 || true
+      start_ui_session
+    fi
   else
-    tmux new-session -s "$TMUX_SESSION" "$PYTHON_BIN $ROOT_DIR/客户端/main.py --ui --config $ROOT_DIR/客户端/config.yaml"
+    start_ui_session
+  fi
+  if [ -n "${TMUX:-}" ]; then
+    tmux switch-client -t "$TMUX_SESSION"
+  else
+    tmux attach -t "$TMUX_SESSION"
   fi
 }
 
-detach_ui() { tmux detach-client -s "$TMUX_SESSION" || true; }
-logs() { tail -f "$ROOT_DIR/客户端/client.log"; }
+detach_ui() { tmux detach-client -s "$TMUX_SESSION" >/dev/null 2>&1 || true; }
+logs() { tail -f "$LOG_FILE"; }
 
 case "${1:-status}" in
   install) install_service ;;
@@ -58,5 +116,5 @@ case "${1:-status}" in
   attach) attach_ui ;;
   detach) detach_ui ;;
   logs) logs ;;
-  *) echo "用法: $0 {install|start|stop|restart|status|attach|detach|logs}"; exit 1 ;;
+  *) echo "Usage: $0 {install|start|stop|restart|status|attach|detach|logs}"; exit 1 ;;
 esac
