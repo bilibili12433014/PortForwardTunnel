@@ -786,7 +786,7 @@ class ClientRuntime:
                 return
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("127.0.0.1", pairing.local_port))
+        listener.bind(("0.0.0.0", pairing.local_port))
         listener.listen(64)
         with self.state_lock:
             self.listeners[key] = listener
