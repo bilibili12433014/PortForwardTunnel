@@ -52,6 +52,19 @@ require_service_installed() {
   exit 1
 }
 
+service_running() {
+  systemctl is-active --quiet "$SERVICE_NAME"
+}
+
+require_service_running() {
+  require_service_installed
+  if service_running; then
+    return 0
+  fi
+  echo "Service is not running yet. Run: bash $0 start"
+  exit 1
+}
+
 start_service() {
   require_service_installed
   sudo systemctl start "$SERVICE_NAME"
@@ -85,6 +98,7 @@ session_pane_dead() {
 
 attach_ui() {
   require_python
+  require_service_running
   if ! command -v tmux >/dev/null 2>&1; then
     echo "tmux is not installed"
     exit 1
@@ -104,6 +118,12 @@ attach_ui() {
   fi
 }
 
+run_ui_current() {
+  require_python
+  require_service_running
+  exec "$PYTHON_BIN" "$MAIN_FILE" --ui --config "$CONFIG_FILE"
+}
+
 detach_ui() { tmux detach-client -s "$TMUX_SESSION" >/dev/null 2>&1 || true; }
 logs() { tail -f "$LOG_FILE"; }
 
@@ -114,7 +134,8 @@ case "${1:-status}" in
   restart) restart_service ;;
   status) status_service ;;
   attach) attach_ui ;;
+  ui) run_ui_current ;;
   detach) detach_ui ;;
   logs) logs ;;
-  *) echo "Usage: $0 {install|start|stop|restart|status|attach|detach|logs}"; exit 1 ;;
+  *) echo "Usage: $0 {install|start|stop|restart|status|attach|ui|detach|logs}"; exit 1 ;;
 esac
