@@ -26,7 +26,7 @@ class FramedSocket:
         self.lock = threading.Lock()
 
     def send_json(self, payload: dict[str, Any]) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         frame = struct.pack("!I", len(body)) + body
         with self.lock:
             self.sock.sendall(frame)
@@ -49,7 +49,7 @@ class SecureChannel:
         self.cipher = cipher
 
     def send(self, payload: dict[str, Any]) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         encrypted = self.cipher.encrypt(body)
         self.framed_socket.send_json({"type": "secure", **encrypted})
 

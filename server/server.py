@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from shared.config import load_yaml, save_yaml
-from shared.crypto import SessionCipher, ensure_self_signed_cert, generate_rsa_pair, generate_session_key, random_salt, rsa_encrypt, verify_slow_proof
+from shared.crypto import SessionCipher, build_slow_proof, ensure_self_signed_cert, generate_password_salt, generate_rsa_pair, generate_session_key, random_salt, rsa_encrypt, verify_slow_proof
 from shared.logging_utils import setup_logger
 from shared.protocol import FramedSocket, SecureChannel
 
@@ -36,12 +36,13 @@ class ClientSession:
 
 class TunnelServer:
     def __init__(self, config_path: str | Path):
-        self.config_path = Path(config_path)
+        self.config_path = Path(config_path).resolve()
+        self.base_dir = self.config_path.parent
         self.config = load_yaml(self.config_path)
         self.host = self.config.get("server", {}).get("host", "0.0.0.0")
         self.port = int(self.config.get("server", {}).get("port", 4000))
         self.timeout = int(self.config.get("server", {}).get("timeout_seconds", 10))
-        self.log_path = ROOT / "服务端" / self.config.get("server", {}).get("log_file", "server.log")
+        self.log_path = self.base_dir / self.config.get("server", {}).get("log_file", "server.log")
         self.logger = setup_logger("tunnel.server", self.log_path)
         self.server_secret = str(self.config.get("auth", {}).get("server_secret", ""))
         self.super_auth_secret = str(self.config.get("server", {}).get("super_auth_secret", self.config.get("auth", {}).get("super_auth_secret", "")))
@@ -54,6 +55,16 @@ class TunnelServer:
         self.streams: dict[str, dict[str, Any]] = {}
         self.lock = threading.RLock()
 
+    def _tune_tcp_socket(self, sock: socket.socket) -> None:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
+        try:
+            if sock.family in (socket.AF_INET, socket.AF_INET6):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
 
     def _load_client_connect_secrets(self) -> dict[str, str]:
         result: dict[str, str] = {}
@@ -77,7 +88,7 @@ class TunnelServer:
         save_yaml(self.config_path, self.config)
 
     def _load_or_create_keys(self) -> tuple[bytes, bytes]:
-        key_dir = ROOT / "服务端" / "keys"
+        key_dir = self.base_dir / "keys"
         key_dir.mkdir(parents=True, exist_ok=True)
         private_path = key_dir / "server_private.pem"
         public_path = key_dir / "server_public.pem"
@@ -101,11 +112,13 @@ class TunnelServer:
     def start(self) -> None:
         server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._tune_tcp_socket(server_socket)
         server_socket.bind((self.host, self.port))
         server_socket.listen(128)
         self.logger.info("server started at %s:%s", self.host, self.port)
         while True:
             raw_sock, address = server_socket.accept()
+            self._tune_tcp_socket(raw_sock)
             threading.Thread(target=self._client_worker, args=(raw_sock, address), daemon=True).start()
 
     def _client_worker(self, raw_sock: socket.socket, address: tuple[str, int]) -> None:
@@ -129,13 +142,16 @@ class TunnelServer:
             can_initiate_tunnels = False
             auth_mode = ""
             assigned_auth_secret = ""
+            auth_secret_used = ""
             client_secret = self.client_connect_secrets.get(name, "")
             if client_secret and verify_slow_proof(client_secret, salt, timestamp, proof_salt, proof, self.timeout):
                 can_initiate_tunnels = True
                 auth_mode = "full"
+                auth_secret_used = client_secret
             elif self.super_auth_secret and verify_slow_proof(self.super_auth_secret, salt, timestamp, proof_salt, proof, self.timeout):
                 can_initiate_tunnels = True
                 auth_mode = "super"
+                auth_secret_used = self.super_auth_secret
                 assigned_auth_secret = uuid.uuid4().hex
                 try:
                     with self.lock:
@@ -146,13 +162,17 @@ class TunnelServer:
                     raise
             elif self.server_secret and verify_slow_proof(self.server_secret, salt, timestamp, proof_salt, proof, self.timeout):
                 auth_mode = "inbound_only"
+                auth_secret_used = self.server_secret
             else:
                 reason = "密钥错误"
                 framed.send_json({"type": "auth_fail", "reason": reason, "code": "invalid_auth_secret"})
                 raise PermissionError(f"auth failed for {name}")
             client_public_key = hello.get("client_public_key", "").encode("utf-8")
             session_key = generate_session_key()
-            framed.send_json({"type": "auth_ok", "server_public_key": self.public_key.decode("utf-8"), "encrypted_session_key": base64.b64encode(rsa_encrypt(client_public_key, session_key)).decode("ascii"), "tunnel_permission": "full" if can_initiate_tunnels else "inbound_only", "assigned_auth_secret": assigned_auth_secret})
+            server_salt = random_salt()
+            server_timestamp = int(time.time())
+            server_proof_salt = generate_password_salt()
+            framed.send_json({"type": "auth_ok", "server_public_key": self.public_key.decode("utf-8"), "encrypted_session_key": base64.b64encode(rsa_encrypt(client_public_key, session_key)).decode("ascii"), "tunnel_permission": "full" if can_initiate_tunnels else "inbound_only", "assigned_auth_secret": assigned_auth_secret, "server_salt": server_salt, "server_timestamp": server_timestamp, "server_proof_salt": server_proof_salt, "server_proof": build_slow_proof(auth_secret_used, server_salt, server_timestamp, server_proof_salt)})
             channel = SecureChannel(framed, SessionCipher(session_key))
             session = ClientSession(name=name, socket=client_sock, address=address, channel=channel, public_key=client_public_key, last_seen=time.time(), can_initiate_tunnels=can_initiate_tunnels, auth_mode=auth_mode)
             with self.lock:
@@ -313,19 +333,28 @@ class TunnelServer:
             else:
                 session.channel.send({"type": "stream_error", "stream_id": stream_id, "tunnel_id": tunnel_id, "reason": "forbidden"})
                 return
-            self.streams[stream_id] = {"tunnel_id": tunnel_id, "from": session.name, "to": peer}
+            self.streams[stream_id] = {"tunnel_id": tunnel_id, "from": session.name, "to": peer, "ended": set()}
         self._safe_send(peer, {"type": "incoming_stream", "tunnel_id": tunnel_id, "stream_id": stream_id, "peer": session.name, "target_port": tunnel["target_port"]})
 
     def _forward_stream_message(self, session: ClientSession, message: dict[str, Any]) -> None:
         stream_id = str(message.get("stream_id", ""))
         with self.lock:
             stream = self.streams.get(stream_id)
-        if not stream:
-            return
-        target = stream["to"] if session.name == stream["from"] else stream["from"]
-        if message.get("type") in {"stream_end", "stream_error"}:
-            with self.lock:
+            if not stream:
+                return
+            if session.name == stream["from"]:
+                target = stream["to"]
+            elif session.name == stream["to"]:
+                target = stream["from"]
+            else:
+                return
+            if message.get("type") == "stream_error":
                 self.streams.pop(stream_id, None)
+            elif message.get("type") == "stream_end":
+                ended = stream.setdefault("ended", set())
+                ended.add(session.name)
+                if len(ended) >= 2:
+                    self.streams.pop(stream_id, None)
         self._safe_send(target, message)
 
     def _handle_close_tunnel(self, session: ClientSession, message: dict[str, Any]) -> None:
@@ -343,7 +372,7 @@ class TunnelServer:
 
 
 if __name__ == "__main__":
-    config_file = os.environ.get("TUNNEL_SERVER_CONFIG", str(ROOT / "服务端" / "config.yaml"))
+    config_file = os.environ.get("TUNNEL_SERVER_CONFIG", str(Path(__file__).resolve().parent / "config.yaml"))
     TunnelServer(config_file).start()
 
 

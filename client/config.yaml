@@ -14,3 +14,4 @@ client:
   control_socket: /tmp/relay_tunnel_control.sock
   reconnect_interval_seconds: 5
   max_resend_attempts: 3
+  max_stream_buffer_bytes: 4194304

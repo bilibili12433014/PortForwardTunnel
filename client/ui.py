@@ -58,6 +58,7 @@ class TunnelUI:
         self.local_port_edit = urwid.Edit("本地监听端口: ")
         self.remote_port_edit = urwid.Edit("远程转发端口: ")
         self.auto_connect = urwid.CheckBox("启动时自动连接", state=True)
+        self.allow_external_access = urwid.CheckBox("允许其他机器访问", state=False)
         self.result_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.refresh_inflight = False
         self.last_auto_refresh = 0.0
@@ -162,6 +163,7 @@ class TunnelUI:
                 self.local_port_edit,
                 self.remote_port_edit,
                 self.auto_connect,
+                self.allow_external_access,
             ])
         elif self.selection_mode == "pairing":
             items.extend([
@@ -171,6 +173,7 @@ class TunnelUI:
                 self.local_port_edit,
                 self.remote_port_edit,
                 self.auto_connect,
+                self.allow_external_access,
             ])
         else:
             items.extend([
@@ -220,6 +223,7 @@ class TunnelUI:
             "local_port": self._parse_port(self.local_port_edit.edit_text, "本地监听端口"),
             "remote_port": self._parse_port(self.remote_port_edit.edit_text, "远程转发端口"),
             "auto_connect": self.auto_connect.get_state(),
+            "allow_external_access": self.allow_external_access.get_state(),
         }
 
     def _read_edit_pairing_payload(self) -> dict[str, Any] | None:
@@ -231,6 +235,7 @@ class TunnelUI:
             "local_port": self._parse_port(self.local_port_edit.edit_text, "本地监听端口"),
             "remote_port": self._parse_port(self.remote_port_edit.edit_text, "远程转发端口"),
             "auto_connect": self.auto_connect.get_state(),
+            "allow_external_access": self.allow_external_access.get_state(),
             "editing": True,
             "original_target_name": str(pairing.get("target_name", "")),
             "original_local_port": int(pairing.get("local_port", 0) or 0),
@@ -241,6 +246,7 @@ class TunnelUI:
         self.local_port_edit.edit_text = ""
         self.remote_port_edit.edit_text = ""
         self.auto_connect.set_state(True)
+        self.allow_external_access.set_state(False)
 
     def _ensure_selection_state(self) -> None:
         pairing = self._selected_pairing_payload()
@@ -342,6 +348,7 @@ class TunnelUI:
         self.local_port_edit.edit_text = str(pairing.get("local_port", ""))
         self.remote_port_edit.edit_text = str(pairing.get("remote_port", ""))
         self.auto_connect.set_state(bool(pairing.get("auto_connect", False)))
+        self.allow_external_access.set_state(bool(pairing.get("allow_external_access", False)))
         self._set_pairing_mode_texts(pairing)
         self._render()
 
@@ -409,7 +416,8 @@ class TunnelUI:
         self.summary_text.set_text(f"当前客户端: {self.state.get('client', '-')}  服务器: {self.state.get('server', '-')}  状态: {connected}  权限: {permission}  服务器客户端: {len(self.clients)}  转发组: {len(self.state.get('pairings', []))}  活跃流: {self.state.get('streams', 0)}")
         selected = self._selected_pairing_payload()
         if selected:
-            detail = f"当前转发: {selected.get('target_name')}  本地 {selected.get('local_port')} -> 远程 {selected.get('remote_port')}  状态: {self._display_status(selected.get('status'))}"
+            access_scope = "允许外部访问" if selected.get("allow_external_access") else "仅本机访问"
+            detail = f"当前转发: {selected.get('target_name')}  本地 {selected.get('local_port')} -> 远程 {selected.get('remote_port')}  状态: {self._display_status(selected.get('status'))}  访问: {access_scope}"
             if selected.get("last_error"):
                 detail += f"  错误: {selected.get('last_error')}"
             self.detail_text.set_text(detail)

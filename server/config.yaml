@@ -9,7 +9,3 @@ auth:
 tls:
   cert_file: keys/server_cert.pem
   key_file: keys/server_tls_key.pem
-clients:
-- node-a: 35db92efbd754e0cbfeae3a6e8b80d88
-- node-b: connect-auth-b
-- node-c1: e575f1a040294c849572409a282d7f22

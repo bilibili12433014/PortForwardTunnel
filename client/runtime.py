@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 import base64
+import ipaddress
 import os
 import queue
 import socket
@@ -40,6 +41,7 @@ class Pairing:
     local_port: int
     remote_port: int
     auto_connect: bool = True
+    allow_external_access: bool = False
     tunnel_id: str | None = None
     status: str = "idle"
     last_error: str = ""
@@ -56,12 +58,16 @@ class StreamState:
     mode: str
     pending: dict[int, tuple[bytes, float, int]] = field(default_factory=dict)
     seen: set[int] = field(default_factory=set)
+    queued: set[int] = field(default_factory=set)
     next_seq: int = 1
+    queued_bytes: int = 0
+    write_queue: queue.SimpleQueue[tuple[int, bytes] | None] = field(default_factory=queue.SimpleQueue)
     ready: threading.Event = field(default_factory=threading.Event)
     closed: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
     eof_sent: bool = False
     eof_received: bool = False
+    write_shutdown: bool = False
 
 
 class RuntimeControlProxy:
@@ -198,13 +204,15 @@ class SocketControlClient:
 
 class ClientRuntime:
     def __init__(self, config_path: str | Path):
-        self.config_path = Path(config_path)
+        self.config_path = Path(config_path).resolve()
+        self.base_dir = self.config_path.parent
         self.config = load_yaml(self.config_path)
         self.server_host = self.config.get("server", {}).get("host", "127.0.0.1")
         self.server_port = int(self.config.get("server", {}).get("port", 4000))
         self.timeout = int(self.config.get("server", {}).get("timeout_seconds", 10))
         self.reconnect_interval = int(self.config.get("client", {}).get("reconnect_interval_seconds", 5))
         self.max_resend_attempts = int(self.config.get("client", {}).get("max_resend_attempts", 3))
+        self.max_stream_buffer_bytes = int(self.config.get("client", {}).get("max_stream_buffer_bytes", 4 * 1024 * 1024))
         self.name = self.config.get("client", {}).get("name", "node-a")
         self.secret = self.config.get("client", {}).get("secret", "change-me")
         self.server_secret = self.config.get("server", {}).get("auth_secret", "")
@@ -213,7 +221,7 @@ class ClientRuntime:
         self.proxy_host, self.proxy_port = proxy.split(":", 1) if ":" in str(proxy) else ("", "")
         self.use_proxy = bool(self.config.get("server", {}).get("use_socks_proxy", False))
         self.forward_host = self.config.get("client", {}).get("forward_host", "127.0.0.1")
-        self.log_path = ROOT / "客户端" / self.config.get("client", {}).get("log_file", "client.log")
+        self.log_path = self.base_dir / self.config.get("client", {}).get("log_file", "client.log")
         self.logger = setup_logger(f"tunnel.client.{self.name}", self.log_path, enable_console=False)
         self.control_endpoint = self._build_control_endpoint()
         self.tls_context = self._build_client_tls_context()
@@ -221,7 +229,6 @@ class ClientRuntime:
         self.stop_event = threading.Event()
         self.connected = threading.Event()
         self.channel: SecureChannel | None = None
-        self.channel_lock = threading.Lock()
         self.state_lock = threading.RLock()
         self.connection_generation = 0
         self.remote_profiles = self._load_remote_profiles()
@@ -239,6 +246,7 @@ class ClientRuntime:
         self.remote_clients_refreshing = threading.Event()
         self.remote_clients_requested_at = 0.0
         self.remote_clients_updated_at = 0.0
+        self._local_ip_cache: set[str] | None = None
 
     def _load_remote_profiles(self) -> list[RemoteProfile]:
         remotes: dict[str, RemoteProfile] = {}
@@ -265,7 +273,13 @@ class ClientRuntime:
             remote_port = int(item.get("remote_port", 0) or 0)
             if not target_name or local_port <= 0 or remote_port <= 0:
                 continue
-            pairing = Pairing(target_name=target_name, local_port=local_port, remote_port=remote_port, auto_connect=bool(item.get("auto_connect", True)))
+            pairing = Pairing(
+                target_name=target_name,
+                local_port=local_port,
+                remote_port=remote_port,
+                auto_connect=bool(item.get("auto_connect", True)),
+                allow_external_access=bool(item.get("allow_external_access", False)),
+            )
             pairing.desired_active = bool(pairing.auto_connect)
             pairings.append(pairing)
         return pairings
@@ -287,25 +301,50 @@ class ClientRuntime:
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         return context
 
-    def _pin_server_fingerprint(self, fingerprint: str) -> None:
+    def _store_server_fingerprint(self, fingerprint: str) -> None:
         normalized = normalize_fingerprint(fingerprint)
         if not normalized:
             raise ssl.SSLError("invalid server fingerprint")
-        if self.server_fingerprint:
-            if self.server_fingerprint != normalized:
-                raise ssl.SSLError(f"server fingerprint mismatch: expected {self.server_fingerprint}, got {normalized}")
-            return
         self.server_fingerprint = normalized
         tls_config = self.config.setdefault("tls", {})
         tls_config["server_fingerprint"] = fingerprint
         save_yaml(self.config_path, self.config)
-        self.logger.info("pinned server TLS fingerprint %s", fingerprint)
+        self.logger.info("stored server TLS fingerprint %s", fingerprint)
 
-    def _verify_server_certificate(self, tls_sock: ssl.SSLSocket) -> None:
+    def _inspect_server_certificate(self, tls_sock: ssl.SSLSocket) -> tuple[str, bool]:
         cert_der = tls_sock.getpeercert(binary_form=True)
         if not cert_der:
             raise ssl.SSLError("server did not provide a TLS certificate")
-        self._pin_server_fingerprint(certificate_fingerprint(cert_der))
+        fingerprint = certificate_fingerprint(cert_der)
+        normalized = normalize_fingerprint(fingerprint)
+        if not normalized:
+            raise ssl.SSLError("invalid server fingerprint")
+        if not self.server_fingerprint or self.server_fingerprint == normalized:
+            return fingerprint, False
+        self.logger.warning("server fingerprint changed from %s to %s; waiting for server auth proof", self.server_fingerprint, normalized)
+        return fingerprint, True
+
+    def _verify_server_auth(self, response: dict[str, Any], auth_secret: str) -> None:
+        if not verify_slow_proof(
+            auth_secret,
+            str(response.get("server_salt", "")),
+            int(response.get("server_timestamp", 0)),
+            str(response.get("server_proof_salt", "")),
+            str(response.get("server_proof", "")),
+            self.timeout,
+        ):
+            raise ConnectionError("服务端身份校验失败")
+
+    def _finalize_server_fingerprint(self, fingerprint: str, fingerprint_changed: bool) -> str:
+        normalized = normalize_fingerprint(fingerprint)
+        if not self.server_fingerprint:
+            self._store_server_fingerprint(fingerprint)
+            return "已记录当前服务端证书指纹"
+        if fingerprint_changed and self.server_fingerprint != normalized:
+            previous = self.server_fingerprint
+            self._store_server_fingerprint(fingerprint)
+            return f"检测到服务端证书更新，指纹已从 {previous} 更新为 {normalized}"
+        return ""
 
     def _store_assigned_server_secret(self, assigned_auth_secret: str) -> str:
         secret = str(assigned_auth_secret).strip()
@@ -327,7 +366,7 @@ class ClientRuntime:
         return self.config.get("client", {}).get("control_socket", "/tmp/relay_tunnel_control.sock")
 
     def _load_or_create_keys(self) -> tuple[bytes, bytes]:
-        key_dir = ROOT / "客户端" / "keys"
+        key_dir = self.base_dir / "keys"
         key_dir.mkdir(parents=True, exist_ok=True)
         private_path = key_dir / f"{self.name}_private.pem"
         public_path = key_dir / f"{self.name}_public.pem"
@@ -343,6 +382,7 @@ class ClientRuntime:
             self.control_server.start()
         threading.Thread(target=self._connection_supervisor, daemon=True, name="server-link").start()
         threading.Thread(target=self._pairing_rebuilder_loop, daemon=True, name="pairing-rebuilder").start()
+        threading.Thread(target=self._stream_maintenance_loop, daemon=True, name="stream-maintainer").start()
 
     def run_forever(self) -> None:
         self.start(with_control=True)
@@ -353,8 +393,21 @@ class ClientRuntime:
         if self.use_proxy and socks is not None:
             sock = socks.socksocket(socket.AF_INET, socket.SOCK_STREAM)
             sock.set_proxy(socks.SOCKS5, self.proxy_host, int(self.proxy_port))
-            return sock
-        return socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        else:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._tune_tcp_socket(sock)
+        return sock
+
+    def _tune_tcp_socket(self, sock: socket.socket) -> None:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
+        try:
+            if sock.family in (socket.AF_INET, socket.AF_INET6):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
 
     def _connection_supervisor(self) -> None:
         while not self.stop_event.is_set():
@@ -375,18 +428,27 @@ class ClientRuntime:
         raw_sock.settimeout(self.timeout)
         raw_sock.connect((self.server_host, self.server_port))
         tls_sock = self.tls_context.wrap_socket(raw_sock, server_hostname=self.server_host)
-        self._verify_server_certificate(tls_sock)
+        presented_fingerprint, fingerprint_changed = self._inspect_server_certificate(tls_sock)
         tls_sock.settimeout(None)
         framed = FramedSocket(tls_sock)
+        auth_secret = self.server_secret
         login_salt = random_salt()
         login_timestamp = int(time.time())
         login_proof_salt = generate_password_salt()
-        framed.send_json({"type": "auth_hello", "name": self.name, "salt": login_salt, "timestamp": login_timestamp, "proof_salt": login_proof_salt, "proof": build_slow_proof(self.server_secret, login_salt, login_timestamp, login_proof_salt), "client_public_key": self.public_key.decode("utf-8")})
+        framed.send_json({"type": "auth_hello", "name": self.name, "salt": login_salt, "timestamp": login_timestamp, "proof_salt": login_proof_salt, "proof": build_slow_proof(auth_secret, login_salt, login_timestamp, login_proof_salt), "client_public_key": self.public_key.decode("utf-8")})
         response = framed.recv_json()
         if response.get("type") != "auth_ok":
             raise ConnectionError(str(response.get("reason", "登录失败")))
+        self._verify_server_auth(response, auth_secret)
         assigned_auth_secret = str(response.get("assigned_auth_secret", "")).strip()
-        connection_notice = self._store_assigned_server_secret(assigned_auth_secret) if assigned_auth_secret else ""
+        notices = []
+        fingerprint_notice = self._finalize_server_fingerprint(presented_fingerprint, fingerprint_changed)
+        if fingerprint_notice:
+            notices.append(fingerprint_notice)
+        assigned_notice = self._store_assigned_server_secret(assigned_auth_secret) if assigned_auth_secret else ""
+        if assigned_notice:
+            notices.append(assigned_notice)
+        connection_notice = "；".join(notices)
         session_key = rsa_decrypt(self.private_key, base64.b64decode(response["encrypted_session_key"]))
         with self.state_lock:
             self.channel = SecureChannel(framed, SessionCipher(session_key))
@@ -411,12 +473,11 @@ class ClientRuntime:
         return channel.recv()
 
     def _send(self, payload: dict[str, Any]) -> None:
-        with self.channel_lock:
-            with self.state_lock:
-                channel = self.channel
-            if not channel:
-                raise ConnectionError("server offline")
-            channel.send(payload)
+        with self.state_lock:
+            channel = self.channel
+        if not channel:
+            raise ConnectionError("server offline")
+        channel.send(payload)
 
     def _heartbeat_loop(self, generation: int) -> None:
         while self.connected.is_set() and not self.stop_event.is_set():
@@ -443,6 +504,76 @@ class ClientRuntime:
                 return pairing
         return None
 
+    def _get_stream(self, stream_id: str) -> StreamState | None:
+        with self.state_lock:
+            return self.streams.get(stream_id)
+
+    def _stream_can_close_unlocked(self, stream: StreamState) -> bool:
+        return stream.eof_sent and stream.eof_received and not stream.pending and not stream.queued and stream.queued_bytes == 0
+
+    def _maybe_shutdown_stream_write(self, stream: StreamState) -> None:
+        with stream.lock:
+            if stream.write_shutdown or not stream.eof_received or stream.queued or stream.queued_bytes:
+                return
+            stream.write_shutdown = True
+        try:
+            stream.sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def _normalize_client_ip(self, address: str) -> str:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            return address
+        if getattr(ip, "ipv4_mapped", None):
+            return str(ip.ipv4_mapped)
+        return str(ip)
+
+    def _load_local_ip_cache(self) -> set[str]:
+        addresses = {"127.0.0.1", "::1"}
+        hostnames = {socket.gethostname(), socket.getfqdn(), "localhost"}
+        for host in hostnames:
+            if not host:
+                continue
+            try:
+                infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+            except OSError:
+                continue
+            for info in infos:
+                sockaddr = info[4]
+                if not sockaddr:
+                    continue
+                addresses.add(self._normalize_client_ip(str(sockaddr[0])))
+            try:
+                _, _, aliases = socket.gethostbyname_ex(host)
+            except OSError:
+                aliases = []
+            for alias in aliases:
+                addresses.add(self._normalize_client_ip(alias))
+        return addresses
+
+    def _local_ip_addresses(self) -> set[str]:
+        if self._local_ip_cache is None:
+            self._local_ip_cache = self._load_local_ip_cache()
+        return self._local_ip_cache
+
+    def _is_allowed_source(self, pairing: Pairing, client_address: tuple[Any, ...]) -> bool:
+        if pairing.allow_external_access:
+            return True
+        if not client_address:
+            return False
+        host = self._normalize_client_ip(str(client_address[0]))
+        if not host:
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_loopback:
+                return True
+        except ValueError:
+            pass
+        return host in self._local_ip_addresses()
+
     def get_state(self) -> dict[str, Any]:
         self.request_remote_clients_refresh()
         with self.state_lock:
@@ -453,7 +584,7 @@ class ClientRuntime:
             pairings = []
             for pairing in self.pairings:
                 counts[pairing.target_name] = counts.get(pairing.target_name, 0) + 1
-                pairings.append({"target_name": pairing.target_name, "local_port": pairing.local_port, "remote_port": pairing.remote_port, "auto_connect": pairing.auto_connect, "tunnel_id": pairing.tunnel_id, "status": pairing.status, "last_error": pairing.last_error, "desired_active": pairing.desired_active, "secret_configured": bool(self._remote_secret_for_target(pairing.target_name))})
+                pairings.append({"target_name": pairing.target_name, "local_port": pairing.local_port, "remote_port": pairing.remote_port, "auto_connect": pairing.auto_connect, "allow_external_access": pairing.allow_external_access, "tunnel_id": pairing.tunnel_id, "status": pairing.status, "last_error": pairing.last_error, "desired_active": pairing.desired_active, "secret_configured": bool(self._remote_secret_for_target(pairing.target_name))})
             remotes = [{"target_name": remote.target_name, "remote_secret": remote.remote_secret, "secret_configured": bool(remote.remote_secret), "forward_count": counts.get(remote.target_name, 0)} for remote in self.remote_profiles]
             connection_error = self.connection_error
             connection_notice = self.connection_notice
@@ -499,6 +630,7 @@ class ClientRuntime:
         local_port = int(payload.get("local_port", 0) or 0)
         remote_port = int(payload.get("remote_port", 0) or 0)
         auto_connect = bool(payload.get("auto_connect", True))
+        allow_external_access = bool(payload.get("allow_external_access", False))
         original_target_name = str(payload.get("original_target_name", "")).strip()
         original_local_port = int(payload.get("original_local_port", 0) or 0)
         original_remote_port = int(payload.get("original_remote_port", 0) or 0)
@@ -529,6 +661,7 @@ class ClientRuntime:
                 pairing.local_port = local_port
                 pairing.remote_port = remote_port
                 pairing.auto_connect = auto_connect
+                pairing.allow_external_access = allow_external_access
                 pairing.desired_active = should_reconnect or auto_connect
                 pairing.tunnel_id = None
                 pairing.last_request_id = None
@@ -549,7 +682,7 @@ class ClientRuntime:
                     pairing.reconnect_at = 0.0
             self._persist_config()
             return {"ok": True, "message": "转发组已更新", "target_name": target_name, "local_port": local_port, "remote_port": remote_port, "created": False, "updated": True}
-        pairing = Pairing(target_name=target_name, local_port=local_port, remote_port=remote_port, auto_connect=auto_connect)
+        pairing = Pairing(target_name=target_name, local_port=local_port, remote_port=remote_port, auto_connect=auto_connect, allow_external_access=allow_external_access)
         with self.state_lock:
             existing = self._find_pairing(pairing.target_name, pairing.local_port, pairing.remote_port)
             if existing:
@@ -620,7 +753,7 @@ class ClientRuntime:
 
     def _persist_config(self) -> None:
         self.config["remotes"] = [{"target_name": item.target_name, "remote_secret": item.remote_secret} for item in self.remote_profiles]
-        self.config["forwards"] = [{"target_name": item.target_name, "local_port": item.local_port, "remote_port": item.remote_port, "auto_connect": item.auto_connect} for item in self.pairings]
+        self.config["forwards"] = [{"target_name": item.target_name, "local_port": item.local_port, "remote_port": item.remote_port, "auto_connect": item.auto_connect, "allow_external_access": item.allow_external_access} for item in self.pairings]
         self.config.pop("pairings", None)
         save_yaml(self.config_path, self.config)
 
@@ -808,8 +941,13 @@ class ClientRuntime:
                 if not pairing.tunnel_id or pairing.status != "active":
                     return
             try:
-                conn, _ = listener.accept()
+                conn, address = listener.accept()
                 conn.settimeout(None)
+                self._tune_tcp_socket(conn)
+                if not self._is_allowed_source(pairing, address):
+                    self.logger.info("rejected non-local access for %s:%s on port %s from %s", pairing.target_name, pairing.remote_port, pairing.local_port, address[0] if address else "?")
+                    conn.close()
+                    continue
                 tunnel_id = pairing.tunnel_id
                 if not tunnel_id:
                     conn.close()
@@ -818,9 +956,9 @@ class ClientRuntime:
                 stream = StreamState(stream_id=stream_id, tunnel_id=tunnel_id, sock=conn, mode="outbound")
                 with self.state_lock:
                     self.streams[stream_id] = stream
+                threading.Thread(target=self._socket_writer, args=(stream,), daemon=True, name=f"stream-write-{stream_id[:8]}").start()
                 self._send({"type": "start_stream", "tunnel_id": tunnel_id, "stream_id": stream_id})
                 threading.Thread(target=self._await_stream_ready_then_read, args=(stream,), daemon=True).start()
-                threading.Thread(target=self._resend_loop, args=(stream,), daemon=True).start()
             except OSError:
                 return
             except Exception as exc:
@@ -840,24 +978,29 @@ class ClientRuntime:
         self._socket_reader(stream)
 
     def _handle_incoming_stream(self, message: dict[str, Any]) -> None:
+        stream_id = str(message.get("stream_id", ""))
+        threading.Thread(target=self._open_incoming_stream, args=(message,), daemon=True, name=f"stream-open-{stream_id[:8] or 'unknown'}").start()
+
+    def _open_incoming_stream(self, message: dict[str, Any]) -> None:
         stream_id = str(message.get("stream_id"))
         tunnel_id = str(message.get("tunnel_id"))
         target_port = int(message.get("target_port", 0))
         try:
             local_sock = socket.create_connection((self.forward_host, target_port), timeout=self.timeout)
             local_sock.settimeout(None)
+            self._tune_tcp_socket(local_sock)
             stream = StreamState(stream_id=stream_id, tunnel_id=tunnel_id, sock=local_sock, mode="inbound")
             stream.ready.set()
             with self.state_lock:
                 self.streams[stream_id] = stream
             self._send({"type": "stream_ready", "stream_id": stream_id, "tunnel_id": tunnel_id})
+            threading.Thread(target=self._socket_writer, args=(stream,), daemon=True, name=f"stream-write-{stream_id[:8]}").start()
             threading.Thread(target=self._socket_reader, args=(stream,), daemon=True).start()
-            threading.Thread(target=self._resend_loop, args=(stream,), daemon=True).start()
         except Exception as exc:
             self._send({"type": "stream_error", "stream_id": stream_id, "tunnel_id": tunnel_id, "reason": str(exc)})
 
     def _handle_stream_ready(self, message: dict[str, Any]) -> None:
-        stream = self.streams.get(str(message.get("stream_id")))
+        stream = self._get_stream(str(message.get("stream_id")))
         if stream:
             stream.ready.set()
     def _socket_reader(self, stream: StreamState) -> None:
@@ -878,50 +1021,107 @@ class ClientRuntime:
                     self._send({"type": "stream_error", "stream_id": stream.stream_id, "tunnel_id": stream.tunnel_id, "reason": str(exc)})
                 except Exception:
                     pass
+                self._close_stream(stream.stream_id, str(exc))
         finally:
-            self._send_stream_end(stream)
-            self._close_stream(stream.stream_id, "local eof")
+            if not stream.closed.is_set():
+                self._send_stream_end(stream)
+                with stream.lock:
+                    should_close = self._stream_can_close_unlocked(stream)
+                if should_close:
+                    self._close_stream(stream.stream_id, "local eof")
 
     def _send_chunk(self, stream: StreamState, seq: int, data: bytes) -> None:
         self._send({"type": "stream_chunk", "stream_id": stream.stream_id, "tunnel_id": stream.tunnel_id, "seq": seq, "payload": base64.b64encode(data).decode("ascii")})
 
     def _handle_stream_chunk(self, message: dict[str, Any]) -> None:
-        stream = self.streams.get(str(message.get("stream_id")))
+        stream = self._get_stream(str(message.get("stream_id")))
         if not stream or stream.closed.is_set():
             return
         seq = int(message.get("seq", 0))
-        if seq in stream.seen:
+        with stream.lock:
+            if seq in stream.seen:
+                already_seen = True
+                already_queued = False
+            elif seq in stream.queued:
+                already_seen = False
+                already_queued = True
+            else:
+                already_seen = False
+                already_queued = False
+        if already_seen:
             self._send({"type": "stream_ack", "stream_id": stream.stream_id, "tunnel_id": stream.tunnel_id, "seq": seq})
             return
-        data = base64.b64decode(message.get("payload", ""))
+        if already_queued:
+            return
         try:
-            stream.sock.sendall(data)
-            stream.seen.add(seq)
-            if len(stream.seen) > 4096:
-                stream.seen = set(sorted(stream.seen)[-1024:])
-            self._send({"type": "stream_ack", "stream_id": stream.stream_id, "tunnel_id": stream.tunnel_id, "seq": seq})
+            data = base64.b64decode(message.get("payload", ""))
         except Exception as exc:
-            self._send({"type": "stream_error", "stream_id": stream.stream_id, "tunnel_id": stream.tunnel_id, "reason": str(exc)})
-            self._close_stream(stream.stream_id, str(exc))
+            reason = f"invalid stream payload: {exc}"
+            self._send({"type": "stream_error", "stream_id": stream.stream_id, "tunnel_id": stream.tunnel_id, "reason": reason})
+            self._close_stream(stream.stream_id, reason)
+            return
+        with stream.lock:
+            if stream.queued_bytes + len(data) > self.max_stream_buffer_bytes:
+                overflow = True
+            else:
+                overflow = False
+                stream.queued.add(seq)
+                stream.queued_bytes += len(data)
+        if overflow:
+            reason = f"stream buffer overflow ({self.max_stream_buffer_bytes} bytes)"
+            self._send({"type": "stream_error", "stream_id": stream.stream_id, "tunnel_id": stream.tunnel_id, "reason": reason})
+            self._close_stream(stream.stream_id, reason)
+            return
+        stream.write_queue.put((seq, data))
+
+    def _socket_writer(self, stream: StreamState) -> None:
+        try:
+            while not stream.closed.is_set():
+                item = stream.write_queue.get()
+                if item is None:
+                    return
+                seq, data = item
+                stream.sock.sendall(data)
+                with stream.lock:
+                    stream.queued.discard(seq)
+                    stream.queued_bytes = max(0, stream.queued_bytes - len(data))
+                    stream.seen.add(seq)
+                    if len(stream.seen) > 4096:
+                        stream.seen = set(sorted(stream.seen)[-1024:])
+                    should_close = self._stream_can_close_unlocked(stream)
+                self._maybe_shutdown_stream_write(stream)
+                self._send({"type": "stream_ack", "stream_id": stream.stream_id, "tunnel_id": stream.tunnel_id, "seq": seq})
+                if should_close:
+                    self._close_stream(stream.stream_id, "graceful close")
+                    return
+        except Exception as exc:
+            if not stream.closed.is_set():
+                self.logger.exception("stream writer error %s: %s", stream.stream_id, exc)
+                try:
+                    self._send({"type": "stream_error", "stream_id": stream.stream_id, "tunnel_id": stream.tunnel_id, "reason": str(exc)})
+                except Exception:
+                    pass
+                self._close_stream(stream.stream_id, str(exc))
 
     def _handle_stream_ack(self, message: dict[str, Any]) -> None:
-        stream = self.streams.get(str(message.get("stream_id")))
+        stream = self._get_stream(str(message.get("stream_id")))
         if not stream:
             return
         seq = int(message.get("seq", 0))
         with stream.lock:
             stream.pending.pop(seq, None)
-            should_close = stream.eof_sent and stream.eof_received and not stream.pending
+            should_close = self._stream_can_close_unlocked(stream)
         if should_close:
             self._close_stream(stream.stream_id, "graceful close")
 
     def _handle_stream_end(self, message: dict[str, Any]) -> None:
-        stream = self.streams.get(str(message.get("stream_id")))
+        stream = self._get_stream(str(message.get("stream_id")))
         if not stream:
             return
         with stream.lock:
             stream.eof_received = True
-            should_close = stream.eof_sent and not stream.pending
+            should_close = self._stream_can_close_unlocked(stream)
+        self._maybe_shutdown_stream_write(stream)
         if should_close:
             self._close_stream(stream.stream_id, "remote eof")
 
@@ -938,39 +1138,51 @@ class ClientRuntime:
         except Exception:
             pass
 
-    def _resend_loop(self, stream: StreamState) -> None:
-        while not stream.closed.is_set():
-            resend: list[tuple[int, bytes]] = []
-            should_fail = False
-            with stream.lock:
-                now = time.time()
-                for seq, (data, sent_at, attempts) in list(stream.pending.items()):
-                    if now - sent_at < self.timeout:
-                        continue
-                    attempts += 1
-                    if attempts > self.max_resend_attempts:
-                        should_fail = True
-                        break
-                    stream.pending[seq] = (data, now, attempts)
-                    resend.append((seq, data))
-                should_close = stream.eof_sent and stream.eof_received and not stream.pending
-            if should_fail:
+    def _stream_maintenance_loop(self) -> None:
+        while not self.stop_event.is_set():
+            with self.state_lock:
+                streams = list(self.streams.values())
+            resend_items: list[tuple[StreamState, int, bytes]] = []
+            ack_timeout_ids: set[str] = set()
+            graceful_close_ids: set[str] = set()
+            now = time.time()
+            for stream in streams:
+                if stream.closed.is_set():
+                    continue
+                with stream.lock:
+                    should_fail = False
+                    for seq, (data, sent_at, attempts) in list(stream.pending.items()):
+                        if now - sent_at < self.timeout:
+                            continue
+                        attempts += 1
+                        if attempts > self.max_resend_attempts:
+                            should_fail = True
+                            break
+                        stream.pending[seq] = (data, now, attempts)
+                        resend_items.append((stream, seq, data))
+                    if should_fail:
+                        ack_timeout_ids.add(stream.stream_id)
+                    elif self._stream_can_close_unlocked(stream):
+                        graceful_close_ids.add(stream.stream_id)
+            for stream, seq, data in resend_items:
+                if stream.stream_id in ack_timeout_ids or stream.closed.is_set():
+                    continue
+                try:
+                    self._send_chunk(stream, seq, data)
+                except Exception:
+                    self._close_stream(stream.stream_id, "resend failed")
+            for stream_id in ack_timeout_ids:
+                stream = self._get_stream(stream_id)
+                if not stream or stream.closed.is_set():
+                    continue
                 try:
                     self._send({"type": "stream_error", "stream_id": stream.stream_id, "tunnel_id": stream.tunnel_id, "reason": "ack timeout"})
                 except Exception:
                     pass
                 self._close_stream(stream.stream_id, "ack timeout")
-                return
-            for seq, data in resend:
-                try:
-                    self._send_chunk(stream, seq, data)
-                except Exception:
-                    self._close_stream(stream.stream_id, "resend failed")
-                    return
-            if should_close:
-                self._close_stream(stream.stream_id, "graceful close")
-                return
-            time.sleep(1)
+            for stream_id in graceful_close_ids:
+                self._close_stream(stream_id, "graceful close")
+            time.sleep(0.2)
 
     def _close_stream(self, stream_id: str, reason: str) -> None:
         with self.state_lock:
@@ -978,6 +1190,10 @@ class ClientRuntime:
         if not stream:
             return
         stream.closed.set()
+        try:
+            stream.write_queue.put(None)
+        except Exception:
+            pass
         try:
             stream.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -1060,8 +1276,3 @@ def build_socket_control(config_path: str | Path):
     else:
         endpoint = config.get("client", {}).get("control_socket", "/tmp/relay_tunnel_control.sock")
     return SocketControlClient(endpoint)
-
-
-
-
-
