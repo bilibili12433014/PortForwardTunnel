@@ -210,6 +210,8 @@ class ClientRuntime:
         self.server_host = self.config.get("server", {}).get("host", "127.0.0.1")
         self.server_port = int(self.config.get("server", {}).get("port", 4000))
         self.timeout = int(self.config.get("server", {}).get("timeout_seconds", 10))
+        self.heartbeat_interval = max(1.0, float(self.config.get("client", {}).get("heartbeat_interval_seconds", 5)))
+        self.heartbeat_timeout = max(self.heartbeat_interval * 2, float(self.config.get("client", {}).get("heartbeat_timeout_seconds", max(self.timeout * 2, self.heartbeat_interval * 3))))
         self.reconnect_interval = int(self.config.get("client", {}).get("reconnect_interval_seconds", 5))
         self.max_resend_attempts = int(self.config.get("client", {}).get("max_resend_attempts", 3))
         self.max_stream_buffer_bytes = int(self.config.get("client", {}).get("max_stream_buffer_bytes", 4 * 1024 * 1024))
@@ -246,6 +248,7 @@ class ClientRuntime:
         self.remote_clients_refreshing = threading.Event()
         self.remote_clients_requested_at = 0.0
         self.remote_clients_updated_at = 0.0
+        self.last_server_message_at = 0.0
         self._local_ip_cache: set[str] | None = None
 
     def _load_remote_profiles(self) -> list[RemoteProfile]:
@@ -409,6 +412,28 @@ class ClientRuntime:
         except OSError:
             pass
 
+    def _close_channel(self, channel: SecureChannel | None, reason: str) -> bool:
+        if channel is None:
+            return False
+        with self.state_lock:
+            if self.channel is not channel:
+                return False
+            self.connected.clear()
+            self.can_open_tunnels = False
+            self.channel = None
+            self.connection_error = reason
+            self.connection_generation += 1
+        try:
+            channel.framed_socket.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            channel.framed_socket.sock.close()
+        except OSError:
+            pass
+        self.logger.warning("server channel closed: %s", reason)
+        return True
+
     def _connection_supervisor(self) -> None:
         while not self.stop_event.is_set():
             reason = "server disconnected"
@@ -418,6 +443,8 @@ class ClientRuntime:
                 reason = str(exc)
                 self.logger.exception("connection loop error: %s", exc)
             with self.state_lock:
+                if not self.connected.is_set() and self.connection_error:
+                    reason = self.connection_error
                 self.connection_error = reason
             self._handle_connection_loss(reason)
             if not self.stop_event.is_set():
@@ -457,6 +484,7 @@ class ClientRuntime:
             self.can_open_tunnels = str(response.get("tunnel_permission", "")).strip() == "full"
             self.connection_error = ""
             self.connection_notice = connection_notice
+            self.last_server_message_at = time.time()
         self.connected.set()
         self.logger.info("connected to server %s:%s", self.server_host, self.server_port)
         self.request_remote_clients_refresh(force=True)
@@ -470,25 +498,41 @@ class ClientRuntime:
             channel = self.channel
         if not channel:
             raise ConnectionError("server offline")
-        return channel.recv()
+        message = channel.recv()
+        with self.state_lock:
+            if self.channel is channel:
+                self.last_server_message_at = time.time()
+        return message
 
     def _send(self, payload: dict[str, Any]) -> None:
         with self.state_lock:
             channel = self.channel
         if not channel:
             raise ConnectionError("server offline")
-        channel.send(payload)
+        try:
+            channel.send(payload)
+        except Exception as exc:
+            self._close_channel(channel, f"服务端发送失败: {exc}")
+            raise
 
     def _heartbeat_loop(self, generation: int) -> None:
         while self.connected.is_set() and not self.stop_event.is_set():
             with self.state_lock:
                 if generation != self.connection_generation:
                     return
+                channel = self.channel
+                last_seen = self.last_server_message_at
+            if not channel:
+                return
+            now = time.time()
+            if last_seen and now - last_seen > self.heartbeat_timeout:
+                self._close_channel(channel, f"服务端心跳超时（{int(now - last_seen)} 秒未响应）")
+                return
             try:
                 self._send({"type": "ping"})
             except Exception:
                 return
-            time.sleep(5)
+            self.stop_event.wait(self.heartbeat_interval)
     def _pairing_key(self, target_name: str, local_port: int, remote_port: int) -> str:
         return f"{target_name}:{local_port}:{remote_port}"
 
@@ -577,7 +621,7 @@ class ClientRuntime:
     def get_state(self) -> dict[str, Any]:
         self.request_remote_clients_refresh()
         with self.state_lock:
-            connected = self.connected.is_set() or self.channel is not None
+            connected = self.connected.is_set()
             streams = len(self.streams)
             remote_clients = list(self.remote_clients)
             counts: dict[str, int] = {}

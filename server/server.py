@@ -42,6 +42,7 @@ class TunnelServer:
         self.host = self.config.get("server", {}).get("host", "0.0.0.0")
         self.port = int(self.config.get("server", {}).get("port", 4000))
         self.timeout = int(self.config.get("server", {}).get("timeout_seconds", 10))
+        self.heartbeat_timeout = max(1.0, float(self.config.get("server", {}).get("heartbeat_timeout_seconds", max(self.timeout * 3, 30))))
         self.log_path = self.base_dir / self.config.get("server", {}).get("log_file", "server.log")
         self.logger = setup_logger("tunnel.server", self.log_path)
         self.server_secret = str(self.config.get("auth", {}).get("server_secret", ""))
@@ -116,10 +117,33 @@ class TunnelServer:
         server_socket.bind((self.host, self.port))
         server_socket.listen(128)
         self.logger.info("server started at %s:%s", self.host, self.port)
+        threading.Thread(target=self._stale_client_monitor, daemon=True, name="stale-client-monitor").start()
         while True:
             raw_sock, address = server_socket.accept()
             self._tune_tcp_socket(raw_sock)
             threading.Thread(target=self._client_worker, args=(raw_sock, address), daemon=True).start()
+
+    def _stale_client_monitor(self) -> None:
+        while True:
+            now = time.time()
+            stale: list[tuple[str, socket.socket, float]] = []
+            with self.lock:
+                for session in self.clients.values():
+                    age = now - session.last_seen
+                    if age > self.heartbeat_timeout:
+                        stale.append((session.name, session.socket, age))
+            for name, client_sock, age in stale:
+                self.logger.warning("client %s heartbeat timeout after %.1fs", name, age)
+                self._remove_client(name, client_sock)
+                try:
+                    client_sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    client_sock.close()
+                except OSError:
+                    pass
+            time.sleep(min(5.0, max(1.0, self.timeout / 2)))
 
     def _client_worker(self, raw_sock: socket.socket, address: tuple[str, int]) -> None:
         client_sock: socket.socket | None = None
@@ -250,7 +274,19 @@ class TunnelServer:
             session = self.clients.get(client_name)
         if not session:
             raise ConnectionError(f"client {client_name} offline")
-        session.channel.send(payload)
+        try:
+            session.channel.send(payload)
+        except Exception:
+            self._remove_client(client_name, session.socket)
+            try:
+                session.socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                session.socket.close()
+            except OSError:
+                pass
+            raise
 
     def _dispatch(self, session: ClientSession, message: dict[str, Any]) -> None:
         msg_type = message.get("type")
