@@ -28,6 +28,9 @@ from shared.crypto import SessionCipher, build_slow_proof, certificate_fingerpri
 from shared.logging_utils import setup_logger
 from shared.protocol import FramedSocket, SecureChannel
 
+from .task_api import TaskHTTPServer
+from .tasks import TaskManager
+
 
 @dataclass
 class RemoteProfile:
@@ -80,6 +83,9 @@ class RuntimeControlProxy:
     def list_clients(self) -> dict[str, Any]:
         return self.runtime.fetch_remote_clients()
 
+    def set_task_api(self, enabled: bool) -> dict[str, Any]:
+        return self.runtime.set_task_api(enabled)
+
     def save_remote(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.runtime.save_remote(payload)
 
@@ -117,6 +123,7 @@ class ControlServer:
                 path.unlink()
             self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self.sock.bind(str(path))
+            os.chmod(path, 0o600)
         self.sock.listen(8)
         threading.Thread(target=self._loop, daemon=True, name="control-server").start()
 
@@ -141,6 +148,8 @@ class ControlServer:
                     framed.send_json({"ok": True, "data": self.runtime.get_state()})
                 elif action == "list_clients":
                     framed.send_json({"ok": True, "data": self.runtime.fetch_remote_clients()})
+                elif action == "set_task_api" and os.name != "nt":
+                    framed.send_json(self.runtime.set_task_api(payload.get("enabled")))
                 elif action == "save_remote":
                     framed.send_json(self.runtime.save_remote(payload))
                 elif action == "save_pairing":
@@ -186,6 +195,9 @@ class SocketControlClient:
 
     def list_clients(self) -> dict[str, Any]:
         return self._request("list_clients")["data"]
+
+    def set_task_api(self, enabled: bool) -> dict[str, Any]:
+        return self._request("set_task_api", {"enabled": enabled})
 
     def save_remote(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("save_remote", payload)
@@ -250,6 +262,16 @@ class ClientRuntime:
         self.remote_clients_updated_at = 0.0
         self.last_server_message_at = 0.0
         self._local_ip_cache: set[str] | None = None
+        task_config = self.config.get("client", {}).get("task_api", {})
+        if not isinstance(task_config, dict) or type(task_config.get("enabled", False)) is not bool:
+            raise ValueError("client.task_api 必须为映射，enabled 必须为布尔值")
+        self.task_api_port = task_config.get("port", 8400)
+        if type(self.task_api_port) is not int or not 1 <= self.task_api_port <= 65535:
+            raise ValueError("client.task_api.port 必须为 1 到 65535 之间的整数")
+        self.task_api: TaskHTTPServer | None = None
+        self.task_api_error = ""
+        self.task_api_lock = threading.Lock()
+        self.tasks = TaskManager(self)
 
     def _load_remote_profiles(self) -> list[RemoteProfile]:
         remotes: dict[str, RemoteProfile] = {}
@@ -308,10 +330,11 @@ class ClientRuntime:
         normalized = normalize_fingerprint(fingerprint)
         if not normalized:
             raise ssl.SSLError("invalid server fingerprint")
-        self.server_fingerprint = normalized
-        tls_config = self.config.setdefault("tls", {})
-        tls_config["server_fingerprint"] = fingerprint
-        save_yaml(self.config_path, self.config)
+        with self.state_lock:
+            self.server_fingerprint = normalized
+            tls_config = self.config.setdefault("tls", {})
+            tls_config["server_fingerprint"] = fingerprint
+            save_yaml(self.config_path, self.config)
         self.logger.info("stored server TLS fingerprint %s", fingerprint)
 
     def _inspect_server_certificate(self, tls_sock: ssl.SSLSocket) -> tuple[str, bool]:
@@ -344,19 +367,19 @@ class ClientRuntime:
             self._store_server_fingerprint(fingerprint)
             return "已记录当前服务端证书指纹"
         if fingerprint_changed and self.server_fingerprint != normalized:
-            previous = self.server_fingerprint
             self._store_server_fingerprint(fingerprint)
-            return f"检测到服务端证书更新，指纹已从 {previous} 更新为 {normalized}"
+            return "服务端证书指纹已更新"
         return ""
 
     def _store_assigned_server_secret(self, assigned_auth_secret: str) -> str:
         secret = str(assigned_auth_secret).strip()
         if not secret:
             return ""
-        self.server_secret = secret
-        self.config.setdefault("server", {})["auth_secret"] = secret
         try:
-            save_yaml(self.config_path, self.config)
+            with self.state_lock:
+                self.server_secret = secret
+                self.config.setdefault("server", {})["auth_secret"] = secret
+                save_yaml(self.config_path, self.config)
             self.logger.info("updated server auth secret for client %s", self.name)
             return "已通过超级密钥注册，客户端专属连接密钥已更新"
         except Exception as exc:
@@ -381,16 +404,72 @@ class ClientRuntime:
         return private_key, public_key
 
     def start(self, with_control: bool = True) -> None:
+        with self.state_lock:
+            task_config = self.config.setdefault("client", {}).setdefault("task_api", {})
+            if "port" not in task_config:
+                task_config.setdefault("enabled", False)
+                task_config["port"] = self.task_api_port
+                try:
+                    save_yaml(self.config_path, self.config)
+                except OSError:
+                    self.logger.exception("failed to save the default task API port")
         if with_control:
             self.control_server.start()
         threading.Thread(target=self._connection_supervisor, daemon=True, name="server-link").start()
         threading.Thread(target=self._pairing_rebuilder_loop, daemon=True, name="pairing-rebuilder").start()
         threading.Thread(target=self._stream_maintenance_loop, daemon=True, name="stream-maintainer").start()
+        threading.Thread(target=self.tasks.maintain, daemon=True, name="task-maintainer").start()
+        if task_config.get("enabled") is True:
+            self.set_task_api(True, persist=False)
 
     def run_forever(self) -> None:
-        self.start(with_control=True)
-        while not self.stop_event.is_set():
-            time.sleep(1)
+        try:
+            self.start(with_control=True)
+            self.stop_event.wait()
+        finally:
+            self.shutdown_tasks()
+
+    def set_task_api(self, enabled: bool, *, persist: bool = True) -> dict[str, Any]:
+        if type(enabled) is not bool:
+            return {"ok": False, "message": "任务 API 开关值无效"}
+        with self.task_api_lock:
+            server = None
+            try:
+                if enabled and self.task_api is None:
+                    server = TaskHTTPServer(self.tasks, self.task_api_port)
+                if persist:
+                    with self.state_lock:
+                        settings = self.config.setdefault("client", {}).setdefault("task_api", {})
+                        previous = settings.get("enabled", False)
+                        if enabled != previous:
+                            settings["enabled"] = enabled
+                            try:
+                                save_yaml(self.config_path, self.config)
+                            except OSError:
+                                settings["enabled"] = previous
+                                raise
+            except OSError as exc:
+                if server:
+                    server.server_close()
+                self.task_api_error = f"任务 API 设置失败：{exc}"
+                self.logger.error("%s", self.task_api_error)
+                return {"ok": False, "message": self.task_api_error}
+            if server:
+                server.start()
+                self.task_api = server
+            elif not enabled and self.task_api:
+                self.task_api.close()
+                self.task_api = None
+            self.task_api_error = ""
+            return {"ok": True, "message": "任务 API 已开启" if enabled else "任务 API 已关闭"}
+
+    def shutdown_tasks(self) -> None:
+        self.stop_event.set()
+        with self.task_api_lock:
+            if self.task_api:
+                self.task_api.close()
+                self.task_api = None
+        self.tasks.shutdown()
 
     def _make_server_socket(self) -> socket.socket:
         if self.use_proxy and socks is not None:
@@ -504,10 +583,10 @@ class ClientRuntime:
                 self.last_server_message_at = time.time()
         return message
 
-    def _send(self, payload: dict[str, Any]) -> None:
+    def _send(self, payload: dict[str, Any], *, expected_channel: SecureChannel | None = None) -> None:
         with self.state_lock:
             channel = self.channel
-        if not channel:
+        if not channel or (expected_channel is not None and channel is not expected_channel):
             raise ConnectionError("server offline")
         try:
             channel.send(payload)
@@ -633,7 +712,8 @@ class ClientRuntime:
             connection_error = self.connection_error
             connection_notice = self.connection_notice
             can_open_tunnels = self.can_open_tunnels
-        return {"client": self.name, "connected": connected, "server": f"{self.server_host}:{self.server_port}", "remote_clients": remote_clients, "remotes": remotes, "pairings": pairings, "streams": streams, "exit_reason": self.exit_reason, "connection_error": connection_error, "connection_notice": connection_notice, "can_open_tunnels": can_open_tunnels, "clients_updated_at": self.remote_clients_updated_at, "clients_refreshing": self.remote_clients_refreshing.is_set(), "clients_requested_at": self.remote_clients_requested_at}
+        return {"client": self.name, "connected": connected, "server": f"{self.server_host}:{self.server_port}", "remote_clients": remote_clients, "remotes": remotes, "pairings": pairings, "streams": streams, "exit_reason": self.exit_reason, "connection_error": connection_error, "connection_notice": connection_notice, "can_open_tunnels": can_open_tunnels, "clients_updated_at": self.remote_clients_updated_at, "clients_refreshing": self.remote_clients_refreshing.is_set(), "clients_requested_at": self.remote_clients_requested_at,
+                "task_api_enabled": self.task_api is not None, "task_api_port": self.task_api_port, "task_api_error": self.task_api_error}
 
     def request_remote_clients_refresh(self, force: bool = False) -> None:
         if not self.connected.is_set():
@@ -796,10 +876,11 @@ class ClientRuntime:
         return {"ok": True, "message": "转发已断开"}
 
     def _persist_config(self) -> None:
-        self.config["remotes"] = [{"target_name": item.target_name, "remote_secret": item.remote_secret} for item in self.remote_profiles]
-        self.config["forwards"] = [{"target_name": item.target_name, "local_port": item.local_port, "remote_port": item.remote_port, "auto_connect": item.auto_connect, "allow_external_access": item.allow_external_access} for item in self.pairings]
-        self.config.pop("pairings", None)
-        save_yaml(self.config_path, self.config)
+        with self.state_lock:
+            self.config["remotes"] = [{"target_name": item.target_name, "remote_secret": item.remote_secret} for item in self.remote_profiles]
+            self.config["forwards"] = [{"target_name": item.target_name, "local_port": item.local_port, "remote_port": item.remote_port, "auto_connect": item.auto_connect, "allow_external_access": item.allow_external_access} for item in self.pairings]
+            self.config.pop("pairings", None)
+            save_yaml(self.config_path, self.config)
 
     def _mark_desired_pairings_pending(self) -> None:
         with self.state_lock:
@@ -856,6 +937,9 @@ class ClientRuntime:
         self._send({"type": "open_tunnel_request", "request_id": request_id, "target_name": pairing.target_name, "target_port": pairing.remote_port, "listen_port": pairing.local_port, "salt": salt, "timestamp": timestamp, "proof_salt": proof_salt, "proof": build_slow_proof(remote_secret, salt, timestamp, proof_salt)})
     def _handle_server_message(self, message: dict[str, Any]) -> None:
         msg_type = message.get("type")
+        if msg_type == "task_link":
+            self.tasks.relay(message)
+            return
         if msg_type == "pong":
             return
         if msg_type == "session_replaced":
@@ -964,7 +1048,7 @@ class ClientRuntime:
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("0.0.0.0", pairing.local_port))
-        listener.listen(64)
+        listener.listen(socket.SOMAXCONN)
         with self.state_lock:
             self.listeners[key] = listener
         threading.Thread(target=self._listener_loop, args=(pairing, listener), daemon=True, name=f"listen-{pairing.local_port}").start()
@@ -1277,6 +1361,7 @@ class ClientRuntime:
                 pairing.reconnect_at = 0.0
 
     def _handle_connection_loss(self, reason: str) -> None:
+        self.tasks.disconnect(reason)
         if self.stop_event.is_set():
             return
         with self.state_lock:

@@ -10,7 +10,7 @@ from typing import Any
 import urwid
 import yaml
 
-from runtime import SocketControlClient
+from .runtime import SocketControlClient
 
 
 class ClickableRow(urwid.WidgetWrap):
@@ -95,14 +95,21 @@ class TunnelUI:
 
     def _build_action_bar(self):
         buttons = [
-            self._action_button("刷新", self.refresh),
-            self._action_button("保存密钥", self.save_remote),
-            self._action_button("保存转发", self.save_pairing),
-            self._action_button("连接转发", self.connect_pairing),
-            self._action_button("断开转发", self.disconnect_pairing),
-            self._action_button("删除转发", self.delete_pairing),
+            ("刷新", self.refresh),
+            ("保存密钥", self.save_remote),
+            ("保存转发", self.save_pairing),
+            ("连接转发", self.connect_pairing),
+            ("断开转发", self.disconnect_pairing),
+            ("删除转发", self.delete_pairing),
+            ("启停API", self.toggle_task_api),
         ]
-        return urwid.GridFlow(buttons, 18, 1, 0, "left")
+        cells = []
+        for label, handler in buttons:
+            text = urwid.Text(f"<  {label.strip()}  >", wrap="clip")
+            cells.append((ClickableRow(text, handler, normal_attr="button"), text.pack()[0]))
+        bar = urwid.GridFlow([button for button, _ in cells], max(width for _, width in cells), 1, 0, "left")
+        bar.contents[:] = [(button, bar.options(width_amount=width)) for button, width in cells]
+        return bar
 
     def _build_forward_panel(self):
         header = urwid.AttrMap(
@@ -122,10 +129,6 @@ class TunnelUI:
     def _build_config_panel(self):
         self._rebuild_config_panel()
         return urwid.ListBox(self.config_items)
-
-    def _action_button(self, label: str, handler):
-        button = urwid.Button(label, on_press=handler)
-        return urwid.AttrMap(urwid.Padding(button, align="left", width=18), "button", focus_map="button_focus")
 
     def _section_title(self, text: str):
         return urwid.AttrMap(urwid.Text(text), "table_header")
@@ -275,6 +278,10 @@ class TunnelUI:
         self.status_text.set_text("刷新中...")
         self._run_async("refresh", self._fetch_snapshot)
 
+    def toggle_task_api(self, *_args):
+        self.status_text.set_text("正在切换API...")
+        self._run_async("action", self.control.set_task_api, not self.state.get("task_api_enabled", False))
+
     def save_remote(self, *_args):
         if self.selection_mode != "client" or not self.selected_client:
             self.status_text.set_text("请先在左侧选择服务器客户端，再保存该客户端密钥")
@@ -413,7 +420,10 @@ class TunnelUI:
         self._rebuild_config_panel()
         connected = "已连接" if self.state.get("connected") else "未连接"
         permission = "可发起转发" if self.state.get("can_open_tunnels") else ("仅允许被转发" if self.state.get("connected") else "未登录")
-        self.summary_text.set_text(f"当前客户端: {self.state.get('client', '-')}  服务器: {self.state.get('server', '-')}  状态: {connected}  权限: {permission}  服务器客户端: {len(self.clients)}  转发组: {len(self.state.get('pairings', []))}  活跃流: {self.state.get('streams', 0)}")
+        api_state = str(self.state.get("task_api_port", 8400)) if self.state.get("task_api_enabled") else "关闭"
+        if self.state.get("task_api_error"):
+            api_state = "异常"
+        self.summary_text.set_text(f"当前客户端: {self.state.get('client', '-')}  服务器: {self.state.get('server', '-')}  状态: {connected}  权限: {permission}  服务器客户端: {len(self.clients)}  转发组: {len(self.state.get('pairings', []))}  活跃流: {self.state.get('streams', 0)}  API端口: {api_state}")
         selected = self._selected_pairing_payload()
         if selected:
             access_scope = "允许外部访问" if selected.get("allow_external_access") else "仅本机访问"

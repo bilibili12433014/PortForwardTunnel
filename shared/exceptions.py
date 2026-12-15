@@ -8,3 +8,7 @@ class AuthenticationError(TunnelError):
 
 class ProtocolError(TunnelError):
     pass
+
+
+class TaskError(TunnelError):
+    pass

@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 import argparse
+import os
+import signal
 import sys
+from importlib import import_module
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
 CLIENT_DIR = Path(__file__).resolve().parent
+ROOT = CLIENT_DIR.parent
+PACKAGE = __package__ or CLIENT_DIR.name
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-if str(CLIENT_DIR) not in sys.path:
-    sys.path.insert(0, str(CLIENT_DIR))
 
-from runtime import ClientRuntime, RuntimeControlProxy
+
+def stop_daemon(_signum, _frame):
+    raise SystemExit(0)
 
 
 def main() -> None:
@@ -22,17 +26,23 @@ def main() -> None:
     args = parser.parse_args()
 
     config_path = Path(args.config)
+    runtime = import_module(".runtime", PACKAGE)
     if args.daemon:
-        ClientRuntime(config_path).run_forever()
+        if os.name != "nt":
+            signal.signal(signal.SIGTERM, stop_daemon)
+        runtime.ClientRuntime(config_path).run_forever()
         return
-    from ui import TunnelUI, build_socket_control
+    ui = import_module(".ui", PACKAGE)
 
     if args.ui:
-        TunnelUI(build_socket_control(config_path)).run()
+        ui.TunnelUI(ui.build_socket_control(config_path)).run()
         return
-    runtime = ClientRuntime(config_path)
-    runtime.start(with_control=True)
-    TunnelUI(RuntimeControlProxy(runtime)).run()
+    client = runtime.ClientRuntime(config_path)
+    try:
+        client.start(with_control=True)
+        ui.TunnelUI(runtime.RuntimeControlProxy(client)).run()
+    finally:
+        client.shutdown_tasks()
 
 
 if __name__ == "__main__":

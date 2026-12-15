@@ -54,6 +54,7 @@ class TunnelServer:
         self.pending_tunnels: dict[str, dict[str, Any]] = {}
         self.tunnels: dict[str, dict[str, Any]] = {}
         self.streams: dict[str, dict[str, Any]] = {}
+        self.task_links: dict[str, tuple[ClientSession, ClientSession]] = {}
         self.lock = threading.RLock()
 
     def _tune_tcp_socket(self, sock: socket.socket) -> None:
@@ -203,9 +204,14 @@ class TunnelServer:
                 old = self.clients.get(name)
                 self.clients[name] = session
             if old and old.socket is not client_sock:
+                self._close_task_links(old.socket)
                 try:
                     old.channel.send({"type": "session_replaced", "reason": "same client logged in elsewhere"})
                 except Exception:
+                    pass
+                try:
+                    old.socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
                     pass
                 try:
                     old.socket.close()
@@ -232,6 +238,7 @@ class TunnelServer:
                 pass
 
     def _remove_client(self, client_name: str, client_sock: socket.socket) -> None:
+        self._close_task_links(client_sock)
         peers_to_notify: list[tuple[str, dict[str, Any]]] = []
         with self.lock:
             current = self.clients.get(client_name)
@@ -290,6 +297,9 @@ class TunnelServer:
 
     def _dispatch(self, session: ClientSession, message: dict[str, Any]) -> None:
         msg_type = message.get("type")
+        if msg_type == "task_link":
+            self._relay_task_link(session, message)
+            return
         if msg_type == "ping":
             session.channel.send({"type": "pong"})
             return
@@ -312,6 +322,68 @@ class TunnelServer:
             self._handle_close_tunnel(session, message)
             return
         session.channel.send({"type": "error", "message": f"unsupported type {msg_type}"})
+
+    def _send_task_link(self, session: ClientSession, message: dict[str, Any]) -> None:
+        try:
+            session.channel.send(message)
+        except OSError:
+            try:
+                session.socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def _close_task_links(self, sock: socket.socket) -> None:
+        with self.lock:
+            closed = [
+                (link, b if a.socket is sock else a)
+                for link, (a, b) in self.task_links.items()
+                if a.socket is sock or b.socket is sock
+            ]
+            for link, _ in closed:
+                self.task_links.pop(link)
+        for link, peer in closed:
+            self._send_task_link(peer, {"type": "task_link", "link": link, "event": "close", "reason": "任务对端已断线"})
+
+    def _relay_task_link(self, session: ClientSession, message: dict[str, Any]) -> None:
+        link = message.get("link")
+        event = message.get("event")
+        if not isinstance(link, str) or len(link) != 32 or any(c not in "0123456789abcdef" for c in link):
+            return
+        if event not in ("open", "data", "close"):
+            return
+        if event != "close" and not isinstance(message.get("data"), dict):
+            return
+        reason = ""
+        with self.lock:
+            if self.clients.get(session.name) is not session:
+                return
+            if event == "open":
+                name = message.get("target")
+                peer = self.clients.get(name) if isinstance(name, str) else None
+                if not session.can_initiate_tunnels:
+                    reason = "权限受限：当前登录密钥仅允许接收任务"
+                elif peer is None or peer is session:
+                    reason = "目标客户端不可用"
+                elif link in self.task_links:
+                    reason = "任务连接标识重复"
+                else:
+                    self.task_links[link] = (session, peer)
+            else:
+                pair = self.task_links.get(link)
+                if pair is None or (session is not pair[0] and session is not pair[1]):
+                    return
+                peer = pair[1] if session is pair[0] else pair[0]
+                if event == "close":
+                    del self.task_links[link]
+        if reason:
+            self._send_task_link(session, {"type": "task_link", "link": link, "event": "close", "reason": reason})
+        elif peer is not None:
+            outbound = {"type": "task_link", "link": link, "event": event, "peer": session.name}
+            if event != "close":
+                outbound["data"] = message["data"]
+            else:
+                outbound["reason"] = str(message.get("reason", ""))[:512]
+            self._send_task_link(peer, outbound)
 
     def _handle_list_clients(self, session: ClientSession) -> None:
         with self.lock:
